@@ -1,0 +1,639 @@
+// Full-screen Entry / Edit sheet: 4 modes, top-right 儲存, draft auto-save, dirty-check on cancel.
+import * as ledger from './ledger_engine.js';
+import * as invest from './investment_engine.js';
+
+const MODES = ['支出', '收入', '轉帳', '投資'];
+const LAST_USED_KEY = 'entry_last_used';
+const DEFAULT_PROJECT = '無特別專案';
+const RECEIVABLE = '待收款';
+const isReceivableTransfer = (fa, ta) => fa === RECEIVABLE || ta === RECEIVABLE;
+
+function precisionOf(cur) {
+  const c = String(cur || 'TWD').toUpperCase();
+  if (c === 'TWD' || c === 'NTD' || c === '') return 0;
+  if (c === 'USD') return 2;
+  return null;
+}
+function rawNumText(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n === 0) return '';
+  return String(n);
+}
+
+export function createEntrySheet(app, root, { onClose } = {}) {
+  const { h, util } = app;
+  let form = null;
+  let editing = null; // original tx when editing
+  let initial = '';
+  let draftTimer = null;
+  let saving = false;
+
+  // ------------------------------------------------------------ data helpers
+  const names = (arr) => (arr || []).map((x) => (typeof x === 'string' ? x : x?.name ?? x?.main ?? x?.sub ?? '')).filter(Boolean);
+
+  function accountChoices(includeName) {
+    let list = [];
+    try { list = ledger.visibleAccounts?.(app.state) || []; } catch (e) { console.error(e); }
+    if (!list.length) list = app.accounts().filter((a) => !Number(a.hidden));
+    let out = list.map((a) => (typeof a === 'string' ? app.account(a) || { name: a } : a))
+      .filter((a) => a && a.name && a.name !== RECEIVABLE);
+    for (const extra of [].concat(includeName || [])) {
+      if (extra && !String(extra).startsWith('SEC:') && !out.some((a) => a.name === extra)) {
+        out = out.concat(app.account(extra) || { name: extra });
+      }
+    }
+    return out;
+  }
+  function mains(type) {
+    try {
+      const r = names(ledger.categoriesFor?.(app.state, type));
+      if (r.length) return r;
+    } catch (e) { console.error(e); }
+    const fromState = [...new Set(app.list('categories').filter((c) => c.tx_type === type).sort((a, b) => (a.main_order ?? 0) - (b.main_order ?? 0)).map((c) => c.main))];
+    if (fromState.length) return fromState;
+    const tree = app.domain.DEFAULT_CATEGORY_TREE?.[type] || [];
+    return tree.map((x) => (Array.isArray(x) ? x[0] : x?.main || x)).filter(Boolean);
+  }
+  function subs(type, main) {
+    if (!main) return [];
+    try {
+      const r = names(ledger.subcategoriesFor?.(app.state, type, main));
+      if (r.length) return r;
+    } catch (e) { console.error(e); }
+    const fromState = app.list('categories').filter((c) => c.tx_type === type && c.main === main && c.sub)
+      .sort((a, b) => (a.sub_order ?? 0) - (b.sub_order ?? 0)).map((c) => c.sub);
+    if (fromState.length) return [...new Set(fromState)];
+    const tree = app.domain.DEFAULT_CATEGORY_TREE?.[type] || [];
+    const hit = tree.find((x) => (Array.isArray(x) ? x[0] : x?.main) === main);
+    return hit ? (Array.isArray(hit) ? hit[1] : hit.subs || hit.children || []) : [];
+  }
+  function tickers() {
+    return app.list('securities').slice().sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)).map((s) => s.ticker).filter(Boolean);
+  }
+  const secRef = (t) => {
+    try { if (typeof invest.securityRef === 'function') return invest.securityRef(t); } catch { /* ignore */ }
+    return `SEC:${String(t).trim().toUpperCase()}`;
+  };
+  const isSec = (ref) => {
+    try { if (typeof invest.isSecurityRef === 'function') return !!invest.isSecurityRef(ref); } catch { /* ignore */ }
+    return String(ref || '').startsWith('SEC:');
+  };
+  const tickerOf = (ref) => {
+    try { if (typeof invest.securityTicker === 'function') return invest.securityTicker(ref); } catch { /* ignore */ }
+    return String(ref || '').replace(/^SEC:/, '');
+  };
+
+  function loadLastUsed() {
+    try {
+      const v = JSON.parse(app.getPref(LAST_USED_KEY, '') || '{}');
+      return v && typeof v === 'object' ? v : {};
+    } catch { return {}; }
+  }
+  async function rememberLastUsed() {
+    const mem = loadLastUsed();
+    const pickDef = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v).map(([k, v]) => [k, String(v)]));
+    if (form.mode === '支出' || form.mode === '收入') mem[form.mode] = pickDef({ account: form.account, main: form.main, sub: form.sub });
+    else if (form.mode === '轉帳') mem['轉帳'] = pickDef({ from: form.from_account, to: form.to_account });
+    else mem['投資'] = pickDef({ cash: form.cash_account, ticker: form.ticker });
+    await app.setPref(LAST_USED_KEY, JSON.stringify(mem));
+  }
+
+  function applyLastUsed(mode) {
+    const mem = loadLastUsed()[mode] || {};
+    const accts = accountChoices().map((a) => a.name);
+    const valid = (n) => (n && accts.includes(n) ? n : '');
+    if (mode === '支出' || mode === '收入') {
+      form.account = valid(mem.account) || form.account || accts[0] || '';
+      const ms = mains(mode);
+      form.main = ms.includes(mem.main) ? mem.main : (ms[0] || '');
+      const ss = subs(mode, form.main);
+      form.sub = ss.includes(mem.sub) ? mem.sub : '';
+    } else if (mode === '轉帳') {
+      form.from_account = valid(mem.from) || form.from_account || accts[0] || '';
+      form.to_account = valid(mem.to) || accts.find((n) => n !== form.from_account) || '';
+    } else {
+      form.cash_account = valid(mem.cash) || form.cash_account || accts[0] || '';
+      form.ticker = mem.ticker || form.ticker || tickers()[0] || '';
+    }
+  }
+
+  function blankForm(mode = '支出') {
+    return {
+      mode, tx_date: util.todayIso(), amount: '', in_amount: '', fee: '', report_month: '', note: '',
+      account: '', main: '', sub: '', from_account: '', to_account: '',
+      inv_dir: '買入', cash_account: '', ticker: '', shares: '',
+      split: false, own_amount: '', report_excluded: false, project: DEFAULT_PROJECT,
+    };
+  }
+
+  function formFromTx(tx, { copy = false } = {}) {
+    const f = blankForm(MODES.includes(tx.type) ? tx.type : '支出');
+    f.tx_date = copy ? util.todayIso() : (tx.tx_date || tx.date || util.todayIso());
+    f.note = tx.note || '';
+    f.fee = rawNumText(tx.fee);
+    f.project = tx.project || DEFAULT_PROJECT;
+    f.report_month = copy ? '' : (tx.report_month || '');
+    f.report_excluded = !!Number(tx.report_excluded);
+    if (f.mode === '支出' || f.mode === '收入') {
+      f.account = tx.account || '';
+      f.main = tx.main || '';
+      f.sub = tx.sub || '';
+      f.amount = rawNumText(tx.amount);
+      const recv = Number(tx.receivable_amount) || 0;
+      if (f.mode === '支出' && recv > 0 && !f.report_excluded) {
+        f.split = true;
+        f.own_amount = tx.report_amount === null || tx.report_amount === undefined ? '' : String(Number(tx.report_amount));
+      }
+    } else if (f.mode === '轉帳') {
+      f.from_account = tx.from_account || '';
+      f.to_account = tx.to_account || '';
+      f.amount = rawNumText(tx.out_amount);
+      f.in_amount = rawNumText(tx.in_amount);
+    } else {
+      const selling = isSec(tx.from_account);
+      f.inv_dir = selling ? '賣出' : '買入';
+      f.cash_account = selling ? tx.to_account : tx.from_account;
+      f.ticker = tickerOf(selling ? tx.from_account : tx.to_account);
+      f.amount = rawNumText(selling ? tx.in_amount : tx.out_amount);
+      f.shares = rawNumText(selling ? tx.out_amount : tx.in_amount);
+    }
+    return f;
+  }
+
+  // ------------------------------------------------------------ number parsing
+  function parseAmount(raw, label, { required = true, allowZero = false } = {}) {
+    const text = String(raw ?? '').trim();
+    if (!text) {
+      if (required) throw new Error(`請輸入${label}`);
+      return 0;
+    }
+    let n;
+    try {
+      n = typeof app.domain.parseNumber === 'function' ? app.domain.parseNumber(text) : NaN;
+    } catch { n = NaN; }
+    if (!Number.isFinite(n)) {
+      // Decimal keypads in some locales type "," as the decimal point.
+      const t = /^\d+,\d{1,2}$/.test(text) ? text.replace(',', '.') : text.replace(/,/g, '');
+      n = Number(t);
+    }
+    if (!Number.isFinite(n)) throw new Error(`${label}格式不正確`);
+    if (n < 0 || (!allowZero && required && n === 0)) throw new Error(`${label}必須大於 0`);
+    return n;
+  }
+  function checkPrecision(value, cur, label, originalValue) {
+    if (originalValue !== undefined && value === Number(originalValue)) return; // untouched legacy precision
+    const p = precisionOf(cur);
+    if (p === null) return;
+    const scaled = value * 10 ** p;
+    if (Math.abs(scaled - Math.round(scaled)) > 1e-7) {
+      throw new Error(p === 0 ? `台幣帳戶的${label}只能輸入整數` : `美金帳戶的${label}最多只能到小數點後 2 位`);
+    }
+  }
+  function roundTo(value, cur) {
+    const p = precisionOf(cur);
+    if (p === null) return value;
+    const f = 10 ** p;
+    return Math.sign(value) * Math.round(Math.abs(value) * f + 1e-9) / f;
+  }
+
+  // ------------------------------------------------------------ build draft
+  function buildDraft(f = form) {
+    const date = String(f.tx_date || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('請選擇交易日期');
+    const orig = editing || {};
+    const fee = parseAmount(f.fee, '手續費', { required: false, allowZero: true });
+    const base = { tx_date: date, note: String(f.note || '').trim(), project: f.project || DEFAULT_PROJECT, fee };
+
+    if (f.mode === '支出' || f.mode === '收入') {
+      if (!f.account) throw new Error('請選帳戶');
+      if (!f.main) throw new Error('請選主分類');
+      const cur = app.currencyOf(f.account);
+      const amount = parseAmount(f.amount, '金額');
+      checkPrecision(amount, cur, '金額', orig.type === f.mode ? orig.amount : undefined);
+      checkPrecision(fee, app.currencyOf(f.account), '手續費', orig.fee);
+      const excluded = !!f.report_excluded;
+      let reportAmount = amount;
+      let receivable = 0;
+      if (f.mode === '支出' && f.split && !excluded) {
+        const own = parseAmount(f.own_amount, '自己的金額', { required: true, allowZero: true });
+        if (own < 0 || own > amount) throw new Error('自己的金額必須介於 0 與交易總額之間');
+        checkPrecision(own, cur, '自己的金額', orig.report_amount ?? undefined);
+        reportAmount = own;
+        receivable = roundTo(amount - own, cur);
+      }
+      if (f.report_month && !/^\d{4}-\d{2}$/.test(f.report_month)) throw new Error('費用歸屬月份格式請用 YYYY-MM');
+      return {
+        ...base, type: f.mode, main: f.main, sub: f.sub || '', account: f.account,
+        from_account: '', to_account: '', amount, out_amount: 0, in_amount: 0,
+        report_excluded: excluded ? 1 : 0,
+        report_amount: excluded ? 0 : reportAmount,
+        receivable_amount: receivable,
+        report_month: f.mode === '支出' ? (f.report_month || '') : '',
+      };
+    }
+    if (f.mode === '轉帳') {
+      const fa = f.from_account; const ta = f.to_account;
+      if (!fa || !ta || fa === ta) throw new Error('請選擇兩個不同的轉出／轉入帳戶');
+      const fc = app.currencyOf(fa); const tc = app.currencyOf(ta);
+      const out = parseAmount(f.amount, '轉出金額');
+      // 待收款 repayments take their native currency from the linked source inside the engine:
+      // never force 1:1 here and leave precision checks to the engine.
+      const recvLeg = isReceivableTransfer(fa, ta);
+      const sameCur = fc === tc && !recvLeg;
+      if (!recvLeg) checkPrecision(out, fc, '轉出金額', orig.type === '轉帳' ? orig.out_amount : undefined);
+      const inn = sameCur ? out : parseAmount(f.in_amount, '轉入金額');
+      if (!sameCur && !recvLeg) checkPrecision(inn, tc, '轉入金額', orig.type === '轉帳' ? orig.in_amount : undefined);
+      if (!recvLeg) checkPrecision(fee, fc, '手續費', orig.fee);
+      return {
+        ...base, type: '轉帳', main: '', sub: '', account: '', from_account: fa, to_account: ta,
+        amount: 0, out_amount: out, in_amount: inn, report_excluded: editing ? Number(orig.report_excluded) || 0 : 0,
+        report_amount: null, receivable_amount: 0, report_month: '',
+      };
+    }
+    // 投資
+    const typed = String(f.ticker || '').trim();
+    // Reuse an existing security's exact spelling (desktop tickers are case-insensitive).
+    const ticker = tickers().find((t) => t.toUpperCase() === typed.toUpperCase()) || typed.toUpperCase();
+    if (!f.cash_account) throw new Error('請選現金帳戶');
+    if (!ticker) throw new Error('請輸入股票代號');
+    const cash = parseAmount(f.amount, f.inv_dir === '買入' ? '投入金額' : '賣出所得');
+    const shares = parseAmount(f.shares, '股數');
+    const ccur = app.currencyOf(f.cash_account);
+    const origCash = orig.type === '投資' ? (isSec(orig.from_account) ? orig.in_amount : orig.out_amount) : undefined;
+    checkPrecision(cash, ccur, '金額', origCash);
+    checkPrecision(fee, ccur, '手續費', orig.fee);
+    const ref = secRef(ticker);
+    const buying = f.inv_dir === '買入';
+    return {
+      ...base, type: '投資', main: '', sub: '', account: '',
+      from_account: buying ? f.cash_account : ref,
+      to_account: buying ? ref : f.cash_account,
+      amount: 0, out_amount: buying ? cash : shares, in_amount: buying ? shares : cash,
+      report_excluded: editing ? Number(orig.report_excluded) || 0 : 0,
+      report_amount: null, receivable_amount: 0, report_month: '',
+    };
+  }
+
+  /**
+   * Edit patch: only fields whose form-derived value differs from what the untouched original
+   * form derives. Omitted fields keep the stored value inside the engine ({...old, ...patch}),
+   * so a note-only edit never flips report_amount null<->number, never re-rounds legacy
+   * high-precision amounts and never rewrites an excluded receivable split.
+   */
+  function buildEditPatch() {
+    const next = buildDraft(form);
+    let baseline = null;
+    try { baseline = buildDraft(formFromTx(editing)); } catch { baseline = null; }
+    const patch = {};
+    for (const [k, v] of Object.entries(next)) {
+      if (baseline && Object.is(baseline[k], v)) continue;
+      if (!baseline && Object.is(editing[k], v)) continue;
+      patch[k] = v;
+    }
+    if (!baseline && 'report_amount' in patch && editing.report_amount === null
+        && !('amount' in patch) && !('receivable_amount' in patch) && !('report_excluded' in patch)
+        && patch.report_amount === editing.amount) {
+      delete patch.report_amount; // null already means "same as amount"
+    }
+    if ('type' in patch) Object.assign(patch, next); // a type change rewrites the whole row
+    return patch;
+  }
+
+  // ------------------------------------------------------------ draft persistence
+  const snapshot = () => JSON.stringify(form);
+  function isDirty() { return !root.hidden && !!form && snapshot() !== initial; }
+  // Each meta write is a full IDB commit, so drafts are debounced and only written when they change.
+  let lastDraftForm = '';
+  function scheduleDraft() {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      if (!form || root.hidden) return;
+      const snap = snapshot();
+      if (!isDirty()) {
+        if (lastDraftForm || app.getPref('draft', '')) { lastDraftForm = ''; app.setPref('draft', ''); }
+        return;
+      }
+      if (snap === lastDraftForm) return;
+      lastDraftForm = snap;
+      app.setPref('draft', JSON.stringify({ v: 1, form, editUid: editing?.uid || '', savedAt: util.isoNow() }));
+    }, 700);
+  }
+  async function clearDraft() {
+    clearTimeout(draftTimer);
+    lastDraftForm = '';
+    if (app.getPref('draft', '')) await app.setPref('draft', '');
+  }
+
+  // ------------------------------------------------------------ open / close
+  function show(f, tx) {
+    form = f;
+    editing = tx || null;
+    initial = snapshot();
+    root.hidden = false;
+    app.lockScroll(true);
+    render();
+  }
+  function openNew(prefillTx) {
+    let f;
+    if (prefillTx && typeof prefillTx === 'object' && (prefillTx.type || prefillTx.uid)) {
+      f = formFromTx(prefillTx, { copy: true });
+    } else {
+      f = blankForm(typeof prefillTx === 'string' && MODES.includes(prefillTx) ? prefillTx : '支出');
+      form = f;
+      applyLastUsed(f.mode);
+      if (prefillTx && typeof prefillTx === 'object' && prefillTx.account) f.account = prefillTx.account;
+    }
+    show(f, null);
+    if (!prefillTx || !prefillTx.type) setTimeout(() => root.querySelector('.amount-input')?.focus({ preventScroll: true }), 260);
+  }
+  function openEdit(tx) {
+    if (!tx) return;
+    show(formFromTx(tx), tx);
+  }
+  async function close({ discardDraft = true } = {}) {
+    if (discardDraft) await clearDraft();
+    root.hidden = true;
+    root.replaceChildren();
+    form = null; editing = null; initial = '';
+    app.lockScroll(false);
+    onClose?.();
+  }
+  async function cancel() {
+    if (isDirty()) {
+      const ok = await app.confirm({
+        title: '放棄這筆記錄？', message: '你有尚未儲存的變更，取消後將不會保存。',
+        okText: '放棄變更', cancelText: '繼續編輯', danger: true,
+      });
+      if (!ok) return;
+    }
+    await close();
+  }
+
+  async function offerDraftRestore(raw) {
+    let data;
+    try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { data = null; }
+    if (!data || !data.form) { await app.setPref('draft', ''); return; }
+    const tx = data.editUid ? app.list('transactions').find((t) => t.uid === data.editUid) : null;
+    const ok = await app.confirm({
+      title: '找到未完成的記錄',
+      message: `上次${tx ? '編輯' : '新增'}的內容尚未儲存${data.savedAt ? `（${String(data.savedAt).slice(0, 16).replace('T', ' ')}）` : ''}，要繼續嗎？`,
+      okText: '繼續編輯', cancelText: '捨棄',
+    });
+    if (!ok) { await app.setPref('draft', ''); return; }
+    if (data.editUid && !tx) { await app.setPref('draft', ''); app.toast('原交易已不存在，草稿已捨棄'); return; }
+    const base = tx ? formFromTx(tx) : blankForm();
+    show({ ...base }, tx);
+    form = { ...base, ...data.form };
+    render();
+    scheduleDraft();
+  }
+
+  // ------------------------------------------------------------ save / delete
+  async function save() {
+    if (saving) return;
+    let draft;
+    try { draft = editing ? buildEditPatch() : buildDraft(); } catch (e) { showError(e.message); return; }
+    saving = true;
+    setSaveBusy(true);
+    try {
+      if (editing) {
+        if (typeof ledger.updateTransaction !== 'function') throw new Error('帳務引擎尚未提供 updateTransaction');
+        await ledger.updateTransaction(app.store, editing.uid, draft);
+      } else {
+        if (typeof ledger.addTransaction !== 'function') throw new Error('帳務引擎尚未提供 addTransaction');
+        await ledger.addTransaction(app.store, draft);
+      }
+      await rememberLastUsed();
+      const wasEdit = !!editing;
+      await close();
+      app.toast(wasEdit ? '已更新記錄' : '已記一筆');
+    } catch (e) {
+      console.error(e);
+      showError(String(e?.message || e));
+    } finally {
+      saving = false;
+      setSaveBusy(false);
+    }
+  }
+  async function removeEditing() {
+    if (!editing) return;
+    const ok = await app.confirm({ title: '刪除這筆記錄？', message: '刪除後可在 5 秒內復原。', okText: '刪除', danger: true });
+    if (!ok) return;
+    const tx = editing;
+    try {
+      await ledger.deleteTransaction(app.store, tx.uid);
+    } catch (e) {
+      await app.alert('無法刪除', String(e?.message || e));
+      return;
+    }
+    await close();
+    app.toast('已刪除記錄', {
+      actionLabel: '復原', duration: 5000,
+      onAction: async () => { await ledger.addTransaction(app.store, { ...tx }); app.toast('已復原'); },
+    });
+  }
+
+  // ------------------------------------------------------------ rendering
+  function showError(msg) {
+    const box = root.querySelector('.sheet-error');
+    if (!box) return;
+    box.textContent = msg;
+    box.hidden = !msg;
+    if (msg) box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  function setSaveBusy(b) {
+    const btn = root.querySelector('[data-act="save"]');
+    if (btn) { btn.disabled = b; btn.textContent = b ? '儲存中…' : '儲存'; }
+  }
+  function bindInput(el, key, { rerender = false, transform } = {}) {
+    const handler = () => {
+      form[key] = el.type === 'checkbox' ? el.checked : (transform ? transform(el.value) : el.value);
+      showError('');
+      scheduleDraft();
+      if (rerender) render();
+    };
+    el.addEventListener(el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'date' || el.type === 'month' ? 'change' : 'input', handler);
+    return el;
+  }
+  const field = (label, control, hint) => h('label', { class: 'field' },
+    h('span', { class: 'field-label', text: label }), control, hint ? h('div', { class: 'hint', text: hint }) : null);
+  function select(key, options, { rerender = false, placeholder } = {}) {
+    const el = h('select', { class: 'select' });
+    if (placeholder !== undefined) el.appendChild(h('option', { value: '', text: placeholder }));
+    for (const o of options) {
+      const value = typeof o === 'string' ? o : o.value;
+      const label = typeof o === 'string' ? o : o.label;
+      el.appendChild(h('option', { value, text: label, selected: value === form[key] }));
+    }
+    if (form[key] && !options.some((o) => (typeof o === 'string' ? o : o.value) === form[key])) {
+      el.appendChild(h('option', { value: form[key], text: `${form[key]}（已停用）`, selected: true }));
+    }
+    el.value = form[key] || '';
+    return bindInput(el, key, { rerender });
+  }
+  function amountInput(key, placeholder, cls = '') {
+    const el = h('input', {
+      class: `input ${cls}`, type: 'text', inputmode: 'decimal', autocomplete: 'off', enterkeyhint: 'done',
+      placeholder: placeholder || '0', value: form[key] || '',
+    });
+    return bindInput(el, key, { transform: (v) => v.replace(/[^\d.,\-]/g, '') });
+  }
+  const acctOption = (a) => ({ value: a.name, label: `${a.icon || app.accountIcon(a)} ${a.name}${a.currency && String(a.currency).toUpperCase() !== 'TWD' ? `（${String(a.currency).toUpperCase()}）` : ''}` });
+
+  function switchMode(mode) {
+    if (mode === form.mode) return;
+    const carry = { tx_date: form.tx_date, amount: form.amount, fee: form.fee, report_month: form.report_month, note: form.note };
+    form.mode = mode;
+    Object.assign(form, carry);
+    applyLastUsed(mode);
+    scheduleDraft();
+    render();
+  }
+
+  function render() {
+    if (!form) return;
+    const f = form;
+    const scrollTop = root.querySelector('.sheet-body')?.scrollTop || 0;
+    const header = h('header', { class: 'sheet-header' },
+      h('button', { type: 'button', class: 'sheet-btn left', text: '取消', on: { click: cancel } }),
+      h('h2', { class: 'sheet-title', text: editing ? '編輯記錄' : '記一筆' }),
+      h('button', { type: 'button', class: 'sheet-btn right strong', 'data-act': 'save', text: '儲存', on: { click: save } }));
+
+    const body = h('div', { class: 'sheet-body' });
+    body.appendChild(h('div', { class: 'seg accent-seg', role: 'tablist' },
+      MODES.map((m) => h('button', {
+        type: 'button', class: `seg-btn${m === f.mode ? ' active' : ''}`, role: 'tab', 'aria-selected': m === f.mode ? 'true' : 'false',
+        text: m, on: { click: () => switchMode(m) },
+      }))));
+    body.appendChild(h('p', { class: 'sheet-error', hidden: true }));
+
+    const accts = accountChoices([editing?.account, editing?.from_account, editing?.to_account, f.account, f.from_account, f.to_account, f.cash_account].filter(Boolean));
+    const acctOpts = accts.map(acctOption);
+
+    if (f.mode === '支出' || f.mode === '收入') {
+      const cur = app.currencyOf(f.account);
+      body.appendChild(field(`金額${cur !== 'TWD' ? `（${cur}）` : ''}`, amountInput('amount', '0', 'amount-input')));
+      body.appendChild(field('帳戶', select('account', acctOpts, { rerender: true, placeholder: accts.length ? undefined : '請先新增帳戶' })));
+      const ms = mains(f.mode);
+      const ss = subs(f.mode, f.main);
+      const mainSel = select('main', ms.map((m) => ({ value: m, label: `${app.categoryIcon(m, f.mode)} ${m}` })), { placeholder: '選擇主分類' });
+      mainSel.addEventListener('change', () => { form.sub = ''; render(); });
+      body.appendChild(h('div', { class: 'field-row' },
+        field('主分類', mainSel),
+        field('子分類', select('sub', ss, { placeholder: ss.length ? '（不指定）' : '（無）' }))));
+    } else if (f.mode === '轉帳') {
+      const fc = app.currencyOf(f.from_account); const tc = app.currencyOf(f.to_account);
+      body.appendChild(field(`轉出金額${fc !== 'TWD' ? `（${fc}）` : ''}`, amountInput('amount', '0', 'amount-input')));
+      body.appendChild(h('div', { class: 'field-row' },
+        field('轉出帳戶', select('from_account', acctOpts, { rerender: true, placeholder: '選擇' })),
+        field('轉入帳戶', select('to_account', acctOpts, { rerender: true, placeholder: '選擇' }))));
+      if (f.from_account && f.to_account && isReceivableTransfer(f.from_account, f.to_account)) {
+        body.appendChild(field('轉入金額', amountInput('in_amount', '0'), '待收款收款：幣別依原代墊交易，由帳務引擎換算；同幣別時自動 1:1。'));
+      } else if (f.from_account && f.to_account && fc !== tc) {
+        body.appendChild(field(`轉入金額（${tc}）`, amountInput('in_amount', '0'), '跨幣別轉帳：請輸入實際入帳金額，各依帳戶匯率入帳。'));
+      } else if (f.from_account && f.to_account) {
+        body.appendChild(h('div', { class: 'hint', text: '同幣別轉帳 1:1 入帳。' }));
+      }
+    } else {
+      const ccur = app.currencyOf(f.cash_account);
+      body.appendChild(h('div', { class: 'seg compact' }, ['買入', '賣出'].map((d) => h('button', {
+        type: 'button', class: `seg-btn${f.inv_dir === d ? ' active' : ''}`, text: d,
+        on: { click: () => { form.inv_dir = d; scheduleDraft(); render(); } },
+      }))));
+      body.appendChild(field(`${f.inv_dir === '買入' ? '投入金額' : '賣出所得'}${ccur !== 'TWD' ? `（${ccur}）` : ''}`, amountInput('amount', '0', 'amount-input')));
+      const listId = 'ticker-list';
+      const tickerInput = bindInput(h('input', {
+        class: 'input', type: 'text', list: listId, autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false',
+        placeholder: '例如 0050、VT', value: f.ticker || '',
+      }), 'ticker');
+      body.appendChild(h('div', { class: 'field-row' },
+        field('股票代號', h('div', null, tickerInput, h('datalist', { id: listId }, tickers().map((t) => h('option', { value: t }))))),
+        field('股數', amountInput('shares', '0'))));
+      body.appendChild(field('現金帳戶', select('cash_account', acctOpts, { rerender: true, placeholder: '選擇' })));
+      body.appendChild(h('div', { class: 'hint', text: '買入成本含手續費；賣出已實現損益依 FIFO 計算（不含手續費）。' }));
+    }
+
+    // Date + quick chips
+    const dateInput = bindInput(h('input', { class: 'input', type: 'date', value: f.tx_date, required: true }), 'tx_date', { rerender: false });
+    const setDate = (iso) => { form.tx_date = iso; dateInput.value = iso; scheduleDraft(); };
+    body.appendChild(field('日期', dateInput));
+    body.appendChild(h('div', { class: 'chips', style: { 'margin-top': '-4px', 'margin-bottom': '14px' } },
+      h('button', { type: 'button', class: 'chip', text: '今天', on: { click: () => setDate(util.todayIso()) } }),
+      h('button', { type: 'button', class: 'chip', text: '昨天', on: { click: () => setDate(util.shiftDateIso(util.todayIso(), -1)) } }),
+      h('button', { type: 'button', class: 'chip', text: '-1天', on: { click: () => setDate(util.shiftDateIso(form.tx_date || util.todayIso(), -1)) } }),
+      h('button', { type: 'button', class: 'chip', text: '+1天', on: { click: () => setDate(util.shiftDateIso(form.tx_date || util.todayIso(), 1)) } })));
+
+    body.appendChild(field('備註', bindInput(h('input', {
+      class: 'input', type: 'text', placeholder: '（選填）', value: f.note || '', enterkeyhint: 'done', autocomplete: 'off',
+    }), 'note')));
+
+    // Advanced
+    const adv = h('details', { class: 'advanced' });
+    const hasAdvanced = !!(f.fee || f.report_month || f.split || f.report_excluded);
+    if (hasAdvanced) adv.open = true;
+    const advBody = h('div', { class: 'adv-body' });
+    const feeCur = f.mode === '轉帳' ? app.currencyOf(f.from_account) : f.mode === '投資' ? app.currencyOf(f.cash_account) : app.currencyOf(f.account);
+    advBody.appendChild(field(`手續費${feeCur !== 'TWD' ? `（${feeCur}）` : ''}`, amountInput('fee', '0'),
+      f.mode === '收入' ? '收入手續費會自收入淨額扣除。' : f.mode === '轉帳' ? '由轉出帳戶支付，計入支出「手續費」。' : null));
+    if (f.mode === '支出') {
+      const monthInput = bindInput(h('input', { class: 'input', type: 'month', value: f.report_month || '', placeholder: 'YYYY-MM' }), 'report_month');
+      advBody.appendChild(field('費用歸屬月份', monthInput, '留空為付款當月；例如 12 月刷卡繳 1 月房租可歸屬 1 月。'));
+      if (f.report_month) {
+        advBody.appendChild(h('button', { type: 'button', class: 'btn btn-sm', text: '清除歸屬月份', style: { 'margin-top': '-6px', 'margin-bottom': '12px' }, on: { click: () => { form.report_month = ''; scheduleDraft(); render(); } } }));
+      }
+      const splitSwitch = bindInput(h('input', { type: 'checkbox', checked: f.split, disabled: f.report_excluded }), 'split', { rerender: true });
+      advBody.appendChild(h('label', { class: 'check-row' }, h('span', { text: '有代墊／報銷（拆出待收款）' }), h('span', { class: 'switch' }, splitSwitch, h('span'))));
+      if (f.split && !f.report_excluded) {
+        const cur = app.currencyOf(f.account);
+        let recvText = '—';
+        try {
+          const total = parseAmount(f.amount, '金額', { required: false, allowZero: true });
+          const own = parseAmount(f.own_amount, '自己的金額', { required: false, allowZero: true });
+          if (total && own <= total) recvText = app.plainMoney(roundTo(total - own, cur), cur);
+        } catch { /* ignore */ }
+        const ownInput = amountInput('own_amount', '0');
+        ownInput.addEventListener('input', () => {
+          const out = root.querySelector('[data-recv]');
+          if (!out) return;
+          try {
+            const total = parseAmount(form.amount, '金額', { required: false, allowZero: true });
+            const own = parseAmount(form.own_amount, '自己的金額', { required: false, allowZero: true });
+            out.textContent = total && own <= total ? app.plainMoney(roundTo(total - own, cur), cur) : '—';
+          } catch { out.textContent = '—'; }
+        });
+        advBody.appendChild(h('div', { class: 'field-row' },
+          field('自己的金額（計入報表）', ownInput),
+          h('div', { class: 'field' }, h('span', { class: 'field-label', text: '待收款金額' }),
+            h('div', { class: 'input money', 'data-recv': '', text: recvText, style: { display: 'flex', 'align-items': 'center' } }))));
+      }
+    }
+    if (f.mode === '支出' || f.mode === '收入') {
+      const exSwitch = bindInput(h('input', { type: 'checkbox', checked: f.report_excluded }), 'report_excluded', { rerender: true });
+      advBody.appendChild(h('label', { class: 'check-row' }, h('span', { text: '整筆不列入報表' }), h('span', { class: 'switch' }, exSwitch, h('span'))));
+    }
+    adv.append(h('summary', null, h('span', { text: `進階${hasAdvanced ? '（已設定）' : ''}：手續費${f.mode === '支出' ? '、歸屬月份、代墊' : ''}` })), advBody);
+    body.appendChild(adv);
+
+    if (editing) {
+      if (editing.receivable_key || Number(editing.receivable_amount) > 0) {
+        body.appendChild(h('div', { class: 'hint', text: '此筆含待收款資料：已有沖回時，日期／帳戶／金額受保護且無法刪除。' }));
+      }
+      body.appendChild(h('div', { class: 'btn-row', style: { 'margin-top': '8px' } },
+        h('button', { type: 'button', class: 'btn', text: '複製為新記錄', on: { click: async () => {
+          if (isDirty() && !(await app.confirm({ title: '放棄目前變更？', message: '複製前不會儲存目前的修改。', okText: '複製', danger: true }))) return;
+          const src = editing; await close(); openNew(src);
+        } } }),
+        h('button', { type: 'button', class: 'btn btn-danger', text: '刪除', on: { click: removeEditing } })));
+    }
+
+    root.replaceChildren(header, body);
+    body.scrollTop = scrollTop;
+  }
+
+  // iOS: keep the focused field visible above the keyboard.
+  root.addEventListener('focusin', (e) => {
+    if (e.target.matches('input, select, textarea')) setTimeout(() => e.target.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
+  });
+
+  return { openNew, openEdit, isDirty, offerDraftRestore, close, cancel };
+}
