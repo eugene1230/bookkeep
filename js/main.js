@@ -277,6 +277,7 @@ export function flushPendingRender() {
 
 function renderView({ resetScroll }) {
   const def = ROUTES[app.route] || ROUTES.home;
+  document.body.classList.toggle('route-home', app.route === 'home');
   $('#page-title').textContent = def.title;
   for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.route === app.route);
   const view = $('#view');

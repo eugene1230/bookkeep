@@ -407,3 +407,74 @@ export async function applyFxRates(store, fxRates) {
     throw error;
   }
 }
+
+export async function applyStockQuotes(store, stockQuotes) {
+  const incoming = new Map();
+  for (const [rawTicker, quote] of Object.entries(stockQuotes ?? {})) {
+    const ticker = String(quote?.ticker || rawTicker || "").trim();
+    if (!ticker) continue;
+    const recordDate = parseDateIso(quote?.date);
+    if (!recordDate || recordDate !== quote?.date) continue;
+    try {
+      const price = positiveQuote(quote.price);
+      const currency = String(quote.currency || "").trim().toUpperCase();
+      incoming.set(ticker.toUpperCase(), {
+        ticker,
+        price,
+        date: recordDate,
+        currency: /^[A-Z]{3}$/.test(currency) ? (currency === "NTD" ? BASE_CURRENCY : currency) : "",
+        market: String(quote.market || "").trim(),
+        source: String(quote.source || "github-quotes").trim(),
+      });
+    } catch { /* Skip invalid quote. */ }
+  }
+  if (!incoming.size) return { updatedCount: 0, updatedTickers: [], skippedCount: 0 };
+  const noUpdates = new Error("沒有可更新的股價");
+  try {
+    return await store.commit(["securities", "market_history"], (handles, state) => {
+      const now = new Date().toISOString();
+      const today = todayIso();
+      const quotes = upsertQuotes(handles.market_history, state.market_history);
+      let nextSeq = nextMarketSeq(state.securities);
+      let nextOrder = state.securities.reduce((max, row) => Math.max(max, row.sort_order), -1) + 1;
+      const byUpper = new Map(state.securities.map((row) => [row.ticker.toUpperCase(), row]));
+      const nextSecurities = [...state.securities];
+      const updatedTickers = [];
+      let skippedCount = 0;
+
+      for (const [upper, q] of incoming) {
+        const old = byUpper.get(upper);
+        if (old?.last_update && old.last_update.slice(0, 10) > q.date) {
+          skippedCount += 1;
+          continue;
+        }
+        const code = q.currency || old?.currency || BASE_CURRENCY;
+        const base = old ?? blankSecurity(q.ticker, nextSeq++, nextOrder++);
+        const updated = {
+          ...base,
+          currency: code,
+          market: q.market || base.market,
+          last_price: q.price,
+          last_update: q.date + (q.date === today ? now.slice(10) : "T00:00:00"),
+          source: q.source,
+          fx_rate: currencyRate(state, code),
+        };
+        handles.securities.put(updated);
+        quotes.put({ record_date: q.date, type: "STOCK", code: updated.ticker, quote: code, value: q.price, cost_twd: 0, source: q.source, updated_at: now });
+        if (old) {
+          const idx = nextSecurities.indexOf(old);
+          if (idx >= 0) nextSecurities[idx] = updated;
+        } else {
+          nextSecurities.push(updated);
+        }
+        updatedTickers.push(updated.ticker);
+      }
+      if (!updatedTickers.length) throw noUpdates;
+      savePortfolio({ ...state, securities: nextSecurities }, quotes, today, now);
+      return { updatedCount: updatedTickers.length, updatedTickers, skippedCount };
+    });
+  } catch (error) {
+    if (error === noUpdates) return { updatedCount: 0, updatedTickers: [], skippedCount: incoming.size };
+    throw error;
+  }
+}

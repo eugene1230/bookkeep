@@ -13,7 +13,7 @@ const ACCOUNT_TYPES = ['現金', '銀行', '信用卡', '電子支付', '證券'
 const COMMON_CURRENCIES = ['TWD', 'USD', 'JPY', 'EUR', 'HKD', 'CNY', 'GBP', 'KRW', 'SGD', 'AUD'];
 const FALLBACK_COLORS = ['#A78BFA', '#60A5FA', '#34D399', '#F59E0B', '#F472B6', '#22D3EE', '#FB7185', '#A3E635', '#94A3B8'];
 const RECEIVABLE = '待收款';
-const ui = { seg: '帳戶總覽', assetGran: '月', invGran: '月', fxBusy: false };
+const ui = { seg: '帳戶總覽', assetGran: '月', invGran: '月', fxBusy: false, quoteBusy: false };
 
 // ------------------------------------------------------------ growth curves (step carry-forward from the engine)
 /** Normalise assetGrowth()/investmentGrowth() output ([date, value, highlight] tuples or objects) for renderLineChart. */
@@ -476,6 +476,76 @@ async function updateFx(app, holdings) {
   }
 }
 
+async function syncGithubQuotes(app, holdings, { triggerRefresh = false } = {}) {
+  if (!holdings.length) { app.toast('目前沒有持股'); return; }
+  if (navigator.onLine === false) { app.alert('目前離線', '請連線後再更新股價；現有股價維持不變。'); return; }
+  const cfg = await app.backup?.getConfig?.().catch(() => null);
+  if (!cfg?.enabled || typeof app.backup?.readRepoJson !== 'function') {
+    app.alert('尚未綁定 GitHub 私人倉庫', '請先到右上角「⚙ 設定與備份」綁定你的私人倉庫（bookkeep-backup），即可自動拉取排程抓好的股價。');
+    return;
+  }
+  ui.quoteBusy = true; app.rerender();
+  try {
+    const wanted = [...new Set(holdings.map((h) => String(h.ticker || '').trim()).filter(Boolean))];
+    let triggered = false;
+    const curTickers = await app.backup.readRepoJson('quotes/tickers.json');
+    const existingList = Array.isArray(curTickers?.data?.tickers) ? curTickers.data.tickers
+      : Array.isArray(curTickers?.data) ? curTickers.data : [];
+    const norm = (arr) => [...new Set(arr.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean))].sort().join(',');
+    if (!curTickers.exists || norm(existingList) !== norm(wanted) || triggerRefresh) {
+      await app.backup.writeRepoJson('quotes/tickers.json', {
+        tickers: wanted,
+        requested_at: new Date().toISOString(),
+      }, 'chore: sync bookkeep held tickers');
+      triggered = true;
+    }
+    if (triggerRefresh) {
+      app.toast('已通知 GitHub 私人倉庫重抓股價，約 20 秒後再點「自動抓股價」即可匯入', { duration: 5000 });
+      return;
+    }
+    const latest = await app.backup.readRepoJson('quotes/latest.json');
+    if (!latest.exists || !latest.data?.quotes) {
+      app.alert(
+        triggered ? '已送出持股清單' : '尚無遠端報價檔',
+        triggered
+          ? `已將目前 ${wanted.length} 檔持股同步到私人倉庫（quotes/tickers.json）。\n若已完成 Actions 腳本設定，約 20 秒後再點一次「自動抓股價」即可匯入最新價格！`
+          : '私人倉庫中尚未找到 quotes/latest.json，請確認已上傳 .github/workflows/update_quotes.yml 與 quotes/fetch_quotes.py。',
+      );
+      return;
+    }
+    const applied = await invest.applyStockQuotes(app.store, latest.data.quotes);
+    let fxApplied = 0;
+    if (latest.data.fx && Object.keys(latest.data.fx).length) {
+      const fxRes = await invest.applyFxRates(app.store, latest.data.fx);
+      fxApplied = Number(fxRes?.updatedCount || 0);
+    }
+    const stamp = String(latest.data.updated_at || '').slice(0, 10);
+    const errs = Array.isArray(latest.data.errors) ? latest.data.errors : [];
+    const errText = errs.length ? `；未取得 ${errs.length} 檔` : '';
+    const trigText = triggered ? '（已同步新持股清單，約 20 秒後可再點一次取新價）' : '';
+    if (!applied.updatedCount && !fxApplied) {
+      app.toast(`股價已是最新（遠端更新 ${stamp || '—'}）${errText}${trigText}`, {
+        duration: 4800,
+        actionLabel: '請求重抓',
+        onAction: () => syncGithubQuotes(app, holdings, { triggerRefresh: true }),
+      });
+      return;
+    }
+    const parts = [];
+    if (applied.updatedCount) parts.push(`${applied.updatedCount} 檔股價`);
+    if (fxApplied) parts.push(`${fxApplied} 項匯率`);
+    app.toast(`已更新 ${parts.join('、')}${stamp ? `（${stamp}）` : ''}${errText}${trigText}`, {
+      duration: 4800,
+      actionLabel: '請求重抓',
+      onAction: () => syncGithubQuotes(app, holdings, { triggerRefresh: true }),
+    });
+  } catch (e) {
+    app.alert('自動抓股價失敗', `${String(e?.message || e)}\n現有股價維持不變。`);
+  } finally {
+    ui.quoteBusy = false; app.rerender();
+  }
+}
+
 function priceModal(app, holdings) {
   const { h } = app;
   if (!holdings.length) { app.toast('目前沒有持股'); return; }
@@ -581,10 +651,11 @@ function renderInvestments(app, root) {
       h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '投入成本' }), h('div', { class: 'stat-value', text: app.money(d.cost, 'TWD') })),
       h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '未實現損益' }), h('div', { class: `stat-value ${d.pnl >= 0 ? 'income' : 'expense'}`, text: app.money(d.pnl, 'TWD', { sign: true }) })))));
 
-  // Action bar
+  // Action bar (2x2: GitHub auto quotes, Frankfurter FX, manual price, reorder)
   root.appendChild(h('div', { class: 'invest-actions' },
+    h('button', { type: 'button', class: 'btn btn-primary', id: 'invest-quotes', text: ui.quoteBusy ? '同步中…' : '自動抓股價', disabled: ui.quoteBusy, on: { click: () => syncGithubQuotes(app, holdings) } }),
     h('button', { type: 'button', class: 'btn', id: 'invest-fx', text: ui.fxBusy ? '更新中…' : '更新匯率', disabled: ui.fxBusy, on: { click: () => updateFx(app, holdings) } }),
-    h('button', { type: 'button', class: 'btn', id: 'invest-price', text: '更新股價', on: { click: () => priceModal(app, holdings) } }),
+    h('button', { type: 'button', class: 'btn', id: 'invest-price', text: '手動股價', on: { click: () => priceModal(app, holdings) } }),
     h('button', { type: 'button', class: 'btn', id: 'invest-order', text: '持股排序', on: { click: () => securityOrderModal(app, holdings) } })));
 
   // Collapsible chart: 配置 / 趨勢 / 收合
@@ -646,7 +717,7 @@ function renderInvestments(app, root) {
       h('span', { class: 'card-title', text: '已實現損益（FIFO）' }),
       h('span', { class: `money ${d.realized >= 0 ? 'income' : 'expense'}`, style: { 'font-weight': '700' }, text: app.money(d.realized, 'TWD', { sign: true }) }))));
   }
-  root.appendChild(h('p', { class: 'muted small', style: { margin: '4px 2px 0' }, text: '匯率由 Frankfurter 線上取得；股價請手動快速更新（v1 不連外部股價代理）。' }));
+  root.appendChild(h('p', { class: 'muted small', style: { margin: '4px 2px 0' }, text: '匯率由 Frankfurter 線上取得；綁定 GitHub 私人倉庫後點「自動抓股價」可拉取排程報價（亦可手動修改）。' }));
 }
 
 export function render(app, root, params) {

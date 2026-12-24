@@ -545,18 +545,49 @@ body.sheet-open .toast-wrap { bottom: calc(var(--safe-bottom) + 18px); }
 .rc-confirm .field-row .field, .rf-form .field-row .field { margin-top: 10px; }
 .modal .input, .modal .select { font-size: 16px; }
 
-/* Home: single-screen compact layout (no vertical scroll on iPhone) */
-.home-screen { display: flex; flex-direction: column; gap: 6px; margin-bottom: -20px; }
+/* Home: locked single-screen layout (zero vertical scroll & zero iOS rubber-band) */
+html:has(body.route-home), body.route-home {
+  height: 100vh; height: 100dvh;
+  overflow: hidden; overscroll-behavior: none;
+}
+body.route-home .app {
+  height: 100%; min-height: 0; overflow: hidden;
+}
+body.route-home .view {
+  flex: 1; min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  padding: 6px 14px calc(var(--tabbar-h) + var(--safe-bottom) + 8px);
+}
+.home-screen {
+  flex: 1; min-height: 0;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.home-screen > * { flex: none; }
+.home-screen > .cashflow-card {
+  flex: 1; min-height: 140px;
+  display: flex; flex-direction: column;
+}
+.home-screen > .cashflow-card .cf-chart {
+  flex: 1; min-height: 48px;
+  display: flex; flex-direction: column;
+}
+.home-screen > .cashflow-card .cf-chart .chart {
+  flex: 1; min-height: 0;
+  display: flex; flex-direction: column;
+}
+.home-screen > .cashflow-card .cf-chart .scrub-svg {
+  flex: 1; height: 100%; min-height: 48px; max-height: 140px;
+}
 .home-toolbar { margin-bottom: 0; }
 .home-toolbar .seg.compact .seg-btn { min-height: 28px; font-size: 13.5px; }
 .home-toolbar .select { min-height: 34px; padding-top: 3px; padding-bottom: 3px; }
 .home-period-nav { margin: -4px 0 -4px; }
-.home-period-nav .icon-btn { width: 34px; height: 30px; }
-.home-period-nav .period-label { min-height: 30px; font-size: 14.5px; }
-.home-hero { padding: 9px 12px; margin-bottom: 0; border-radius: 16px; }
+.home-period-nav .icon-btn { width: 34px; height: 28px; }
+.home-period-nav .period-label { min-height: 28px; font-size: 14.5px; }
+.home-hero { padding: 8px 12px; margin-bottom: 0; border-radius: 16px; }
 .home-hero-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.home-hero .hero-value { font-size: 26px; margin: 1px 0 4px; }
-.home-hero .stat-grid { margin-top: 3px; gap: 6px; }
+.home-hero .hero-value { font-size: 25px; margin: 1px 0 4px; }
+.home-hero .stat-grid { margin-top: 2px; gap: 6px; }
 .home-hero .stat { padding: 5px 9px; }
 .home-hero .stat-value { font-size: 15px; }
 .home-card { padding: 8px 11px; margin-bottom: 0; }
@@ -634,7 +665,7 @@ body.sheet-open .toast-wrap { bottom: calc(var(--safe-bottom) + 18px); }
 .growth-seg { margin: 0; width: 132px; flex: none; }
 .growth-hint { margin-top: 4px; }
 .section-seg { margin: 0; width: 168px; flex: none; }
-.invest-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 4px 0 10px; }
+.invest-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 4px 0 10px; }
 .invest-actions .btn { font-size: 14px; padding: 0 6px; min-width: 0; }
 .donut-holder { width: 150px; flex: none; }
 .invest-donut .chart-donut .chart-svg { max-width: 150px; }

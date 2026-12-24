@@ -8,7 +8,7 @@ import { confirmRecurringModal, openRecurringManager, pendingItems, parseAmountT
 const PERIODS = ['日', '週', '月', '年'];
 const CF_DAYS = [30, 60, 90];
 const RECEIVABLE = '待收款';
-const HOME_PENDING_MAX = 2;
+const HOME_PENDING_MAX = 1;
 const ui = { mode: '月', offset: 0, currency: '', cfDays: 30, cfCur: 'TWD' };
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -331,13 +331,9 @@ function pendingCard(app) {
     card.appendChild(h('div', { class: 'muted small pending-empty', text: '目前沒有到期的定期交易或未收齊的待收款。' }));
     return card;
   }
-  // Show up to 2 compact items on Home (prefer 1 recurring + 1 receivable when both exist) so Home fits in one screen.
-  let shown;
-  if (due.length && recv.length) {
-    shown = [{ kind: 'recurring', data: due[0] }, { kind: 'receivable', data: recv[0] }];
-  } else {
-    shown = allItems.slice(0, HOME_PENDING_MAX);
-  }
+  // Show only the top 1 urgent item inline on Home so the single-screen layout
+  // never overflows on any iPhone (remaining items open in the 全部 modal).
+  const shown = allItems.slice(0, HOME_PENDING_MAX);
   card.appendChild(h('div', { class: 'pending-list' }, shown.map((it) => pendingRowEl(app, it))));
   return card;
 }

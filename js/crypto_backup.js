@@ -474,4 +474,48 @@ export class GitHubBackupManager {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+
+  _pathSuffix(filePath) {
+    const clean = String(filePath ?? "").trim().replace(/^\/+|\/+$/g, "");
+    if (!clean || clean.split("/").some(seg => !seg || seg === "." || seg === "..")) throw new Error("檔案路徑無效");
+    return "/contents/" + clean.split("/").map(encodeURIComponent).join("/");
+  }
+
+  async readRepoJson(filePath) {
+    const access = await this._access();
+    const res = await this._request(access, this._pathSuffix(filePath));
+    if (res.status === 404) return { exists: false, sha: "", data: null };
+    if (!res.ok) throw new Error("無法讀取 GitHub 檔案（HTTP " + res.status + "）");
+    const body = await res.json();
+    if (!body?.content || body.encoding !== "base64") {
+      const raw = await this._request(access, this._pathSuffix(filePath), { headers: { Accept: "application/vnd.github.raw+json" } });
+      if (!raw.ok) throw new Error("無法下載 GitHub 檔案（HTTP " + raw.status + "）");
+      return { exists: true, sha: String(body.sha || ""), data: await raw.json() };
+    }
+    const text = new TextDecoder().decode(base64ToBytes(body.content));
+    return { exists: true, sha: String(body.sha || ""), data: JSON.parse(text) };
+  }
+
+  async writeRepoJson(filePath, dataObj, message = "chore: update bookkeep quotes config") {
+    const access = await this._access();
+    const suffix = this._pathSuffix(filePath);
+    let sha = "";
+    const cur = await this._request(access, suffix);
+    if (cur.ok) {
+      const meta = await cur.json();
+      sha = String(meta?.sha || "");
+    } else if (cur.status !== 404) {
+      throw new Error("無法檢查 GitHub 檔案狀態（HTTP " + cur.status + "）");
+    }
+    const content = bytesToBase64(new TextEncoder().encode(JSON.stringify(dataObj, null, 2) + "\n"));
+    const payload = sha ? { message, content, sha } : { message, content };
+    const put = await this._request(access, suffix, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!put.ok) throw new Error("無法寫入 GitHub 檔案（HTTP " + put.status + "）");
+    const saved = await put.json();
+    return { sha: String(saved?.content?.sha || "") };
+  }
 }
