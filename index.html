@@ -15,10 +15,23 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+  <script>(function(){try{var t=localStorage.getItem('bk_mobile_theme_cache'),c={lavender:'#161622',ocean:'#0F172A',sage:'#101916',obsidian:'#111113',oat:'#F6F4EF'};if(!t||!Object.prototype.hasOwnProperty.call(c,t))return;var d=document.documentElement;d.dataset.theme=t;d.dataset.scheme=t==='oat'?'light':'dark';var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',c[t]);if(t==='oat'){var s=document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');if(s)s.setAttribute('content','default');}}catch(e){}})();</script>
   <link rel="stylesheet" href="css/app.css">
+  <link rel="modulepreload" href="js/main.js">
+  <link rel="modulepreload" href="js/store.js">
+  <link rel="modulepreload" href="js/domain.js">
+  <link rel="modulepreload" href="js/portable.js">
+  <link rel="modulepreload" href="js/themes.js">
+  <link rel="modulepreload" href="js/reports_engine.js">
+  <link rel="modulepreload" href="js/investment_engine.js">
+  <link rel="modulepreload" href="js/ledger_engine.js">
+  <link rel="modulepreload" href="js/recurring_engine.js">
+  <link rel="modulepreload" href="js/charts.js">
+  <link rel="modulepreload" href="js/ui_home.js">
+  <link rel="modulepreload" href="js/ui_recurring.js">
   <script type="module" src="js/main.js"></script>
 </head>
-<body>
+<body class="route-home">
   <div id="app" class="app">
     <header class="app-header" id="app-header">
       <h1 class="app-title" id="page-title">首頁</h1>
@@ -36,7 +49,23 @@
     <div class="banner" id="banner" role="status" hidden></div>
 
     <main class="view" id="view" tabindex="-1">
-      <div class="boot-msg" id="boot-msg">載入帳本中…</div>
+      <div class="home-screen boot-skeleton" id="boot-msg" role="status" aria-busy="true" aria-label="載入帳本中…">
+        <div class="sk-toolbar"><span class="sk-block sk-seg"></span><span class="sk-block sk-select"></span></div>
+        <div class="sk-card sk-hero">
+          <span class="sk-line sk-w40"></span>
+          <span class="sk-line sk-big sk-w60"></span>
+          <div class="sk-stats"><span class="sk-block sk-stat"></span><span class="sk-block sk-stat"></span></div>
+        </div>
+        <div class="sk-card sk-cashflow">
+          <span class="sk-line sk-w40"></span>
+          <span class="sk-block sk-chart"></span>
+        </div>
+        <div class="sk-card sk-pending">
+          <span class="sk-line sk-w40"></span>
+          <span class="sk-line sk-w80"></span>
+          <span class="sk-line sk-w60"></span>
+        </div>
+      </div>
     </main>
 
     <nav class="tabbar" id="tabbar" aria-label="主要分頁">

@@ -4,18 +4,14 @@ import * as domain from './domain.js';
 import * as reports from './reports_engine.js';
 import { applyTheme, DEFAULT_THEME } from './themes.js';
 import * as uiHome from './ui_home.js';
-import * as uiAccounts from './ui_accounts.js';
-import * as uiHistory from './ui_history.js';
-import * as uiAnalysis from './ui_analysis.js';
-import { createEntrySheet } from './ui_entry.js';
-import { createSettingsSheet } from './ui_settings.js';
 
 const ROUTES = {
   home: { title: '首頁', mod: uiHome },
-  accounts: { title: '帳戶', mod: uiAccounts },
-  history: { title: '明細', mod: uiHistory },
-  analysis: { title: '報表', mod: uiAnalysis },
+  accounts: { title: '帳戶', mod: null, load: () => import('./ui_accounts.js') },
+  history: { title: '明細', mod: null, load: () => import('./ui_history.js') },
+  analysis: { title: '報表', mod: null, load: () => import('./ui_analysis.js') },
 };
+const THEME_CACHE_KEY = 'bk_mobile_theme_cache';
 const BACKUP_REMINDER_MS = 3 * 24 * 60 * 60 * 1000;
 const DIRTY_REMINDER_MS = 24 * 60 * 60 * 1000;
 const DIRTY_SINCE_KEY = 'bk_sync_dirty_since'; // local-only; never part of the ledger
@@ -245,17 +241,63 @@ export const app = {
   confirm: confirmDialog,
   alert: alertDialog,
   actionSheet,
-  openEntry(prefill) { entrySheet?.openNew(prefill); },
-  openEdit(tx) { entrySheet?.openEdit(tx); },
-  openSettings(section) { settingsSheet?.open(section); },
+  // Synchronous when the sheet is warm so iOS keeps the tap's user-activation (keyboard focus, share()).
+  openEntry(prefill) { if (entrySheet) { entrySheet.openNew(prefill); return; } ensureEntrySheet().then((s) => s?.openNew(prefill)); },
+  openEdit(tx) { if (entrySheet) { entrySheet.openEdit(tx); return; } ensureEntrySheet().then((s) => s?.openEdit(tx)); },
+  openSettings(section) { if (settingsSheet) { settingsSheet.open(section); return; } ensureSettingsSheet().then((s) => s?.open(section)); },
   lockScroll(on) { document.body.classList.toggle('no-scroll', !!on); document.body.classList.toggle('sheet-open', !!on); },
   refreshBanner() { refreshBanner(); },
 };
 
 let entrySheet = null;
+let entrySheetPromise = null;
 let settingsSheet = null;
+let settingsSheetPromise = null;
 let renderQueued = false;
 let pendingWhileSheet = false;
+
+function ensureEntrySheet() {
+  if (entrySheet) return Promise.resolve(entrySheet);
+  if (!entrySheetPromise) {
+    entrySheetPromise = import('./ui_entry.js')
+      .then(({ createEntrySheet }) => {
+        entrySheet = createEntrySheet(app, $('#entry-sheet'), { onClose: flushPendingRender });
+        return entrySheet;
+      })
+      .catch((err) => {
+        entrySheetPromise = null;
+        console.error('load ui_entry', err);
+        return null;
+      });
+  }
+  return entrySheetPromise;
+}
+
+function ensureSettingsSheet() {
+  if (settingsSheet) return Promise.resolve(settingsSheet);
+  if (!settingsSheetPromise) {
+    settingsSheetPromise = import('./ui_settings.js')
+      .then(({ createSettingsSheet }) => {
+        settingsSheet = createSettingsSheet(app, $('#settings-sheet'), { onClose: flushPendingRender });
+        return settingsSheet;
+      })
+      .catch((err) => {
+        settingsSheetPromise = null;
+        console.error('load ui_settings', err);
+        return null;
+      });
+  }
+  return settingsSheetPromise;
+}
+
+async function loadRouteMod(route) {
+  const def = ROUTES[route] || ROUTES.home;
+  if (def.mod) return def.mod;
+  if (!def.promise) {
+    def.promise = def.load().then((m) => { def.mod = m; return m; }).catch((err) => { def.promise = null; throw err; });
+  }
+  return def.promise;
+}
 
 function sheetOpen() {
   return !$('#entry-sheet').hidden || !$('#settings-sheet').hidden;
@@ -276,12 +318,27 @@ export function flushPendingRender() {
 }
 
 function renderView({ resetScroll }) {
-  const def = ROUTES[app.route] || ROUTES.home;
-  document.body.classList.toggle('route-home', app.route === 'home');
+  const route = ROUTES[app.route] ? app.route : 'home';
+  const def = ROUTES[route];
+  document.body.classList.toggle('route-home', route === 'home');
   $('#page-title').textContent = def.title;
-  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.route === app.route);
+  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.route === route);
   const view = $('#view');
   const y = window.scrollY;
+  if (!def.mod) {
+    view.replaceChildren(h('div', { class: 'boot-msg', text: '載入中…' }));
+    loadRouteMod(route).then(() => {
+      if (app.route === route) renderView({ resetScroll });
+    }).catch((err) => {
+      console.error(err);
+      if (app.route === route) {
+        view.replaceChildren(h('div', { class: 'card' },
+          h('div', { class: 'card-title', text: '此頁面暫時無法顯示' }),
+          h('p', { class: 'muted small', text: String(err?.message || err) })));
+      }
+    });
+    return;
+  }
   view.replaceChildren();
   try {
     def.mod.render(app, view, app.params);
@@ -513,6 +570,25 @@ async function requestPersistence() {
 
 // ---------------------------------------------------------------- service worker (user-confirmed update)
 let swRefreshing = false;
+let swManualUpdate = false;
+let swReloading = false;
+const SW_RELOAD_FALLBACK_MS = 3000;
+function reloadOnce() {
+  if (swReloading) return;
+  swReloading = true;
+  location.reload();
+}
+function hasUnsavedEntry() {
+  return !!(entrySheet?.isDirty() || app.getPref('draft', ''));
+}
+function syncSwDiagnostics(data) {
+  if (!data || typeof data !== 'object') return;
+  const d = app.diagnostics;
+  if (data.version) d.swVersion = data.version;
+  if (Number.isFinite(data.expectedCount)) d.swExpectedCount = data.expectedCount;
+  if (Number.isFinite(data.cachedCount)) d.swCachedCount = data.cachedCount;
+  if (typeof data.complete === 'boolean') d.swCacheComplete = data.complete;
+}
 function promptSwUpdate(reg) {
   const worker = reg.waiting;
   if (!worker) return;
@@ -526,7 +602,25 @@ function promptSwUpdate(reg) {
         return;
       }
       swRefreshing = true;
+      swManualUpdate = true;
       worker.postMessage('SKIP_WAITING');
+      // iOS Safari occasionally never fires controllerchange after SKIP_WAITING.
+      setTimeout(reloadOnce, SW_RELOAD_FALLBACK_MS);
+    },
+  });
+}
+/** The new worker already took control silently, but the user started typing: never drop it. */
+function promptSwReload() {
+  app.diagnostics.swStatus = '新版本已就緒，重新載入後生效';
+  toast('新版本已就緒，儲存記錄後點此重新載入', {
+    id: 'sw-update', duration: 0, actionLabel: '重新載入',
+    onAction: async () => {
+      if (entrySheet?.isDirty()) {
+        await alertDialog('尚有未儲存的記錄', '請先儲存或取消正在編輯的記錄，再重新載入 App。');
+        promptSwReload();
+        return;
+      }
+      reloadOnce();
     },
   });
 }
@@ -540,17 +634,26 @@ async function registerServiceWorker() {
     const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
     app.diagnostics.swStatus = navigator.serviceWorker.controller ? '離線快取已啟用' : '首次安裝中（重新開啟後可離線）';
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!swRefreshing) { app.diagnostics.swStatus = '離線快取已啟用'; return; }
-      location.reload();
+      app.diagnostics.swStatus = '離線快取已啟用';
+      if (!swRefreshing) { navigator.serviceWorker.controller?.postMessage('GET_VERSION'); return; }
+      if (!swManualUpdate && hasUnsavedEntry()) {
+        // Silent cold-start switch, but the user already began an entry: prompt instead of reloading.
+        swRefreshing = false;
+        navigator.serviceWorker.controller?.postMessage('GET_VERSION');
+        promptSwReload();
+        return;
+      }
+      reloadOnce();
     });
     navigator.serviceWorker.addEventListener('message', (e) => {
-      if (e.data && e.data.type === 'VERSION') app.diagnostics.swVersion = e.data.version;
+      const type = e.data && e.data.type;
+      if (type === 'VERSION' || type === 'CACHE_STATUS' || type === 'PRECACHE_RESULT') syncSwDiagnostics(e.data);
     });
     navigator.serviceWorker.controller?.postMessage('GET_VERSION');
+    navigator.serviceWorker.controller?.postMessage({ type: 'CACHE_STATUS' });
     if (reg.waiting && navigator.serviceWorker.controller) {
       // Cold start with a waiting worker: switch silently only when no draft is pending.
-      const draft = app.getPref('draft', '');
-      if (!draft && !entrySheet?.isDirty()) { swRefreshing = true; reg.waiting.postMessage('SKIP_WAITING'); return; }
+      if (!hasUnsavedEntry()) { swRefreshing = true; swManualUpdate = false; reg.waiting.postMessage('SKIP_WAITING'); return; }
       promptSwUpdate(reg);
     }
     reg.addEventListener('updatefound', () => {
@@ -572,11 +675,18 @@ async function registerServiceWorker() {
 }
 
 // ---------------------------------------------------------------- boot
+function warmSecondaryModules() {
+  ensureEntrySheet();
+  ensureSettingsSheet();
+  loadRouteMod('accounts').catch(() => {});
+  loadRouteMod('history').catch(() => {});
+  loadRouteMod('analysis').catch(() => {});
+}
+
 async function boot() {
-  applyTheme(DEFAULT_THEME);
-  for (const t of document.querySelectorAll('.tab')) {
-    t.addEventListener('click', () => app.navigate(t.dataset.route, { resetScroll: true }));
-  }
+  let cachedTheme = DEFAULT_THEME;
+  try { cachedTheme = localStorage.getItem(THEME_CACHE_KEY) || DEFAULT_THEME; } catch { /* ignore */ }
+  applyTheme(cachedTheme);
   try {
     await store.open();
     if (typeof store.loadAll === 'function') await store.loadAll();
@@ -589,12 +699,15 @@ async function boot() {
     return;
   }
 
-  applyTheme(app.getPref('mobile_theme', DEFAULT_THEME) || DEFAULT_THEME);
+  const savedTheme = app.getPref('mobile_theme', DEFAULT_THEME) || DEFAULT_THEME;
+  if (savedTheme !== cachedTheme) applyTheme(savedTheme);
+  try { localStorage.setItem(THEME_CACHE_KEY, savedTheme); } catch { /* ignore */ }
   applyPrivacy(String(app.getPref('privacy_mode', '0')) === '1');
 
-  entrySheet = createEntrySheet(app, $('#entry-sheet'), { onClose: flushPendingRender });
-  settingsSheet = createSettingsSheet(app, $('#settings-sheet'), { onClose: flushPendingRender });
-
+  // Tabs are wired only after the ledger is loaded so a mid-boot tap never renders an empty-state flash.
+  for (const t of document.querySelectorAll('.tab')) {
+    t.addEventListener('click', () => app.navigate(t.dataset.route, { resetScroll: true }));
+  }
   $('#add-btn').addEventListener('click', () => app.openEntry());
   $('#settings-btn').addEventListener('click', () => app.openSettings());
   $('#privacy-toggle').addEventListener('click', async () => {
@@ -621,11 +734,17 @@ async function boot() {
 
   // Resume an unsaved draft left by an unexpected close.
   const draft = app.getPref('draft', '');
-  if (draft) entrySheet.offerDraftRestore?.(draft);
+  if (draft) ensureEntrySheet().then((s) => s?.offerDraftRestore?.(draft));
 
-  requestPersistence();
-  registerServiceWorker();
-  initBackup();
+  // Defer background housekeeping & non-Home bundles until after the first Home frame paints.
+  const afterPaint = () => {
+    requestPersistence();
+    registerServiceWorker();
+    initBackup();
+    warmSecondaryModules();
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(afterPaint, 0));
+  else setTimeout(afterPaint, 0);
 }
 
 boot().catch((err) => {

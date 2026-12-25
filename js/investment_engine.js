@@ -2,6 +2,7 @@ import { BASE_CURRENCY, RECEIVABLE_ACCOUNT_NAME, monthBounds, parseDateIso, pars
 import { accountCurrency, accountRate } from "./reports_engine.js";
 
 const dust = 1e-10;
+const fifoCache = new WeakMap();
 
 export function isSecurityRef(ref) {
   return String(ref ?? "").startsWith("SEC:");
@@ -28,6 +29,8 @@ function currencyRate(state, currency) {
 }
 
 export function computeFifoAnalysis(state) {
+  const cached = fifoCache.get(state);
+  if (cached) return cached;
   const positions = new Map();
   const realizedByUid = Object.create(null);
   const targets = new Set(state.securities.map(row => row.ticker));
@@ -138,7 +141,19 @@ export function computeFifoAnalysis(state) {
     market_value_twd: market, total_cost_twd: cost, pnl_twd: pnl,
     return_pct: cost ? pnl / cost * 100 : 0, rows: holdings,
   };
-  return { holdings, realizedByUid, summary };
+  for (const row of holdings) {
+    for (const lot of row.lots) Object.freeze(lot);
+    Object.freeze(row.lots);
+    Object.freeze(row);
+  }
+  for (const row of Object.values(realizedByUid)) Object.freeze(row);
+  const analysis = Object.freeze({
+    holdings: Object.freeze(holdings),
+    realizedByUid: Object.freeze(realizedByUid),
+    summary: Object.freeze(summary),
+  });
+  fifoCache.set(state, analysis);
+  return analysis;
 }
 
 export function investmentSummary(state) {

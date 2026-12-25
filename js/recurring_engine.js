@@ -1,7 +1,7 @@
 import { BASE_CURRENCY, RECEIVABLE_ACCOUNT_NAME, monthBounds, normalizeAmount, parseDateIso,
   shiftDateIso, todayIso, validateAmount } from "./domain.js";
 import { ensureReceivableAccount, writeLedgerTransaction } from "./ledger_engine.js";
-import { accountCurrency, accountRate, computeBalances } from "./reports_engine.js";
+import { accountCurrency, accountRate, computeBalances, transactionsBySeq } from "./reports_engine.js";
 
 function shiftMonth(month, offset) {
   const date = new Date(month + "-01T00:00:00Z");
@@ -149,27 +149,43 @@ const liquid = row => row.nature !== "負債" && ["現金", "銀行", "存款"].
 const cardSpend = row => row.type === "支出" ? row.amount + (row.fee ?? 0) : -Math.max(0, row.amount - (row.fee ?? 0));
 const comparison = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
-function cardBills(state, card, recurring, today, end, cashAccounts) {
-  const activity = new Map();
-  const payments = new Map();
-  function add(date, spend, payment = 0) {
+function cardActivityByMonth(state, cards, recurring, today) {
+  const byCard = new Map(cards.map(card => [card.name, { activity: new Map(), payments: new Map() }]));
+  function add(card, date, spend, payment = 0) {
     const key = date.slice(0, 7);
-    activity.set(key, (activity.get(key) ?? 0) + spend);
-    payments.set(key, (payments.get(key) ?? 0) + payment);
+    card.activity.set(key, (card.activity.get(key) ?? 0) + spend);
+    card.payments.set(key, (card.payments.get(key) ?? 0) + payment);
   }
-  for (const tx of [...state.transactions].sort((a, b) => a.seq - b.seq)) {
-    if (!tx.tx_date || tx.tx_date > today) continue;
-    let spend = 0;
-    let payment = 0;
-    if (tx.account === card.name && ["支出", "收入"].includes(tx.type)) spend = cardSpend(tx);
-    if (["轉帳", "投資"].includes(tx.type)) {
-      if (tx.from_account === card.name) spend = (tx.out_amount ?? 0) + (tx.fee ?? 0);
-      if (tx.to_account === card.name) payment = tx.in_amount ?? 0;
+  if (!byCard.size) return byCard;
+  for (const tx of transactionsBySeq(state)) {
+    const date = tx.tx_date;
+    if (!date || date > today) continue;
+    if (tx.type === "支出" || tx.type === "收入") {
+      const card = byCard.get(tx.account);
+      if (!card) continue;
+      const spend = cardSpend(tx);
+      if (Math.abs(spend) > 1e-12) add(card, date, spend);
+    } else if (tx.type === "轉帳" || tx.type === "投資") {
+      const from = byCard.get(tx.from_account);
+      const to = byCard.get(tx.to_account);
+      const spend = (tx.out_amount ?? 0) + (tx.fee ?? 0);
+      const payment = tx.in_amount ?? 0;
+      if (from && from === to) {
+        if (Math.abs(spend) > 1e-12 || payment > 1e-12) add(from, date, spend, payment);
+      } else {
+        if (from && Math.abs(spend) > 1e-12) add(from, date, spend);
+        if (to && payment > 1e-12) add(to, date, 0, payment);
+      }
     }
-    if (Math.abs(spend) > 1e-12 || payment > 1e-12) add(tx.tx_date, spend, payment);
   }
-  for (const row of recurring) if (row.account === card.name) add(row.due_date, cardSpend(row));
+  for (const row of recurring) {
+    const card = byCard.get(row.account);
+    if (card) add(card, row.due_date, cardSpend(row));
+  }
+  return byCard;
+}
 
+function cardBills(state, card, { activity, payments }, today, end, cashAccounts) {
   const lastMonth = shiftMonth(end.slice(0, 7), -1);
   const firstMonth = [...activity.keys(), lastMonth].sort()[0];
   let credit = Math.max(0, card.initial ?? 0);
@@ -249,8 +265,9 @@ export function futureCashflowByCurrency(state, days = 30, today = todayIso()) {
     const delta = row.type === "收入" ? row.amount - (row.fee ?? 0) : -cardSpend(row);
     addEvent(accountCurrency(state, row.account), row.due_date < today ? today : row.due_date, delta, row);
   }
-  const bills = state.accounts.filter(row => row.account_type === "信用卡" && row.credit_due_day > 0)
-    .flatMap(card => cardBills(state, card, recurring, today, end, cashAccounts))
+  const cards = state.accounts.filter(row => row.account_type === "信用卡" && row.credit_due_day > 0);
+  const cardActivity = cardActivityByMonth(state, cards, recurring, today);
+  const bills = cards.flatMap(card => cardBills(state, card, cardActivity.get(card.name), today, end, cashAccounts))
     .sort((a, b) => comparison(a.due_date, b.due_date) || comparison(a.account, b.account)
       || a.statement_year - b.statement_year || a.statement_month - b.statement_month);
   for (const bill of bills) addEvent(bill.currency, bill.due_date, -bill.amount, bill);

@@ -20,6 +20,100 @@ function rawNumText(v) {
   return String(n);
 }
 
+// ------------------------------------------------------------ amount arithmetic (no eval / Function)
+const OP_CHARS = { '×': '*', '÷': '/', '＋': '+', '－': '-', '−': '-', '＊': '*', '／': '/', '（': '(', '）': ')' };
+const EXPR_CHAR_RE = /[+\-*/×÷＋－−＊／()（）]/;
+const PLAIN_NUMBER_RE = /^\s*-?[\d,]*\.?\d*\s*$/;
+
+/** True when the text is an arithmetic expression rather than a plain (optionally negative) number. */
+export function isAmountExpr(text) {
+  const t = String(text ?? '');
+  return EXPR_CHAR_RE.test(t) && !PLAIN_NUMBER_RE.test(t);
+}
+
+/** Strip IEEE-754 noise (0.1+0.2) while keeping up to 10 decimals. */
+function cleanFloat(v) {
+  if (!Number.isFinite(v)) return v;
+  const r = Math.round(v * 1e10) / 1e10;
+  return Number.isFinite(r) ? Number(r.toPrecision(15)) : v;
+}
+
+/**
+ * Safe recursive-descent evaluator for + - * / with parentheses and standard precedence.
+ * Returns { ok: true, value } or { ok: false, error } (Chinese message). Never uses eval.
+ */
+export function evaluateAmountExpr(text, { allowZero = false } = {}) {
+  const src = String(text ?? '').replace(/[×÷＋－−＊／（）]/g, (c) => OP_CHARS[c]).replace(/\s+/g, '');
+  if (!src) return { ok: false, error: '請輸入金額' };
+  const tokens = [];
+  const re = /(\d[\d,]*(?:\.\d*)?|\.\d+)|([+\-*/()])/y;
+  let pos = 0;
+  while (pos < src.length) {
+    re.lastIndex = pos;
+    const m = re.exec(src);
+    if (!m) return { ok: false, error: '算式格式不正確' };
+    if (m[1] !== undefined) {
+      // "12,5" from a comma-decimal keypad is a decimal; other commas are thousands separators.
+      const raw = /^\d+,\d{1,2}$/.test(m[1]) ? m[1].replace(',', '.') : m[1].replace(/,/g, '');
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return { ok: false, error: '算式格式不正確' };
+      tokens.push({ t: 'n', v: n });
+    } else tokens.push({ t: m[2] });
+    pos = re.lastIndex;
+  }
+  let i = 0;
+  const fail = (msg) => { const e = new Error(msg); e.calc = true; throw e; };
+  const peek = () => tokens[i]?.t;
+  function factor(depth) {
+    if (depth > 64) fail('算式過於複雜');
+    const tok = tokens[i];
+    if (!tok) fail('算式未完成');
+    if (tok.t === '+' || tok.t === '-') { i += 1; const v = factor(depth + 1); return tok.t === '-' ? -v : v; }
+    if (tok.t === 'n') { i += 1; return tok.v; }
+    if (tok.t === '(') {
+      i += 1;
+      const v = expr(depth + 1);
+      if (peek() !== ')') fail('括號不成對');
+      i += 1;
+      return v;
+    }
+    return fail('算式格式不正確');
+  }
+  function term(depth) {
+    let v = factor(depth);
+    while (peek() === '*' || peek() === '/') {
+      const op = tokens[i].t;
+      i += 1;
+      const r = factor(depth);
+      if (op === '/' && r === 0) fail('除數不可為 0');
+      v = op === '*' ? v * r : v / r;
+    }
+    return v;
+  }
+  function expr(depth) {
+    let v = term(depth);
+    while (peek() === '+' || peek() === '-') {
+      const op = tokens[i].t;
+      i += 1;
+      const r = term(depth);
+      v = op === '+' ? v + r : v - r;
+    }
+    return v;
+  }
+  let value;
+  try {
+    value = expr(0);
+    if (i < tokens.length) fail(peek() === ')' ? '括號不成對' : '算式格式不正確');
+  } catch (e) {
+    if (e && e.calc) return { ok: false, error: e.message };
+    throw e;
+  }
+  if (!Number.isFinite(value)) return { ok: false, error: '算式結果無效' };
+  value = cleanFloat(value);
+  if (value < 0 || (!allowZero && value === 0)) return { ok: false, error: '算式結果必須大於 0' };
+  return { ok: true, value };
+}
+
 export function createEntrySheet(app, root, { onClose } = {}) {
   const { h, util } = app;
   let form = null;
@@ -89,13 +183,15 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       return v && typeof v === 'object' ? v : {};
     } catch { return {}; }
   }
-  async function rememberLastUsed() {
+  /** Next value of the last-used memory, or null when it would not change (skips a DB commit). */
+  function nextLastUsed() {
     const mem = loadLastUsed();
     const pickDef = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v).map(([k, v]) => [k, String(v)]));
     if (form.mode === '支出' || form.mode === '收入') mem[form.mode] = pickDef({ account: form.account, main: form.main, sub: form.sub });
     else if (form.mode === '轉帳') mem['轉帳'] = pickDef({ from: form.from_account, to: form.to_account });
     else mem['投資'] = pickDef({ cash: form.cash_account, ticker: form.ticker });
-    await app.setPref(LAST_USED_KEY, JSON.stringify(mem));
+    const text = JSON.stringify(mem);
+    return text === String(app.getPref(LAST_USED_KEY, '') || '') ? null : text;
   }
 
   function applyLastUsed(mode) {
@@ -161,11 +257,24 @@ export function createEntrySheet(app, root, { onClose } = {}) {
   }
 
   // ------------------------------------------------------------ number parsing
-  function parseAmount(raw, label, { required = true, allowZero = false } = {}) {
+  /** Round an arithmetic result to the account currency (TWD integer, USD 2dp, others untouched). */
+  function exprResult(text, cur, { allowZero = false } = {}) {
+    const r = evaluateAmountExpr(text, { allowZero });
+    if (!r.ok) return r;
+    const value = cur ? cleanFloat(roundTo(r.value, cur)) : r.value;
+    if (value < 0 || (!allowZero && value === 0)) return { ok: false, error: '算式結果必須大於 0' };
+    return { ok: true, value };
+  }
+  function parseAmount(raw, label, { required = true, allowZero = false, cur } = {}) {
     const text = String(raw ?? '').trim();
     if (!text) {
       if (required) throw new Error(`請輸入${label}`);
       return 0;
+    }
+    if (isAmountExpr(text)) {
+      const r = exprResult(text, cur, { allowZero: allowZero || !required });
+      if (!r.ok) throw new Error(`${label}：${r.error}`);
+      return r.value;
     }
     let n;
     try {
@@ -208,14 +317,14 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       if (!f.account) throw new Error('請選帳戶');
       if (!f.main) throw new Error('請選主分類');
       const cur = app.currencyOf(f.account);
-      const amount = parseAmount(f.amount, '金額');
+      const amount = parseAmount(f.amount, '金額', { cur });
       checkPrecision(amount, cur, '金額', orig.type === f.mode ? orig.amount : undefined);
       checkPrecision(fee, app.currencyOf(f.account), '手續費', orig.fee);
       const excluded = !!f.report_excluded;
       let reportAmount = amount;
       let receivable = 0;
       if (f.mode === '支出' && f.split && !excluded) {
-        const own = parseAmount(f.own_amount, '自己的金額', { required: true, allowZero: true });
+        const own = parseAmount(f.own_amount, '自己的金額', { required: true, allowZero: true, cur });
         if (own < 0 || own > amount) throw new Error('自己的金額必須介於 0 與交易總額之間');
         checkPrecision(own, cur, '自己的金額', orig.report_amount ?? undefined);
         reportAmount = own;
@@ -235,13 +344,13 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       const fa = f.from_account; const ta = f.to_account;
       if (!fa || !ta || fa === ta) throw new Error('請選擇兩個不同的轉出／轉入帳戶');
       const fc = app.currencyOf(fa); const tc = app.currencyOf(ta);
-      const out = parseAmount(f.amount, '轉出金額');
+      const recvLeg = isReceivableTransfer(fa, ta);
+      const out = parseAmount(f.amount, '轉出金額', { cur: recvLeg ? undefined : fc });
       // 待收款 repayments take their native currency from the linked source inside the engine:
       // never force 1:1 here and leave precision checks to the engine.
-      const recvLeg = isReceivableTransfer(fa, ta);
       const sameCur = fc === tc && !recvLeg;
       if (!recvLeg) checkPrecision(out, fc, '轉出金額', orig.type === '轉帳' ? orig.out_amount : undefined);
-      const inn = sameCur ? out : parseAmount(f.in_amount, '轉入金額');
+      const inn = sameCur ? out : parseAmount(f.in_amount, '轉入金額', { cur: recvLeg ? undefined : tc });
       if (!sameCur && !recvLeg) checkPrecision(inn, tc, '轉入金額', orig.type === '轉帳' ? orig.in_amount : undefined);
       if (!recvLeg) checkPrecision(fee, fc, '手續費', orig.fee);
       return {
@@ -256,9 +365,9 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     const ticker = tickers().find((t) => t.toUpperCase() === typed.toUpperCase()) || typed.toUpperCase();
     if (!f.cash_account) throw new Error('請選現金帳戶');
     if (!ticker) throw new Error('請輸入股票代號');
-    const cash = parseAmount(f.amount, f.inv_dir === '買入' ? '投入金額' : '賣出所得');
-    const shares = parseAmount(f.shares, '股數');
     const ccur = app.currencyOf(f.cash_account);
+    const cash = parseAmount(f.amount, f.inv_dir === '買入' ? '投入金額' : '賣出所得', { cur: ccur });
+    const shares = parseAmount(f.shares, '股數');
     const origCash = orig.type === '投資' ? (isSec(orig.from_account) ? orig.in_amount : orig.out_amount) : undefined;
     checkPrecision(cash, ccur, '金額', origCash);
     checkPrecision(fee, ccur, '手續費', orig.fee);
@@ -323,6 +432,25 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     lastDraftForm = '';
     if (app.getPref('draft', '')) await app.setPref('draft', '');
   }
+  /**
+   * After a successful save: last-used memory + draft clear in ONE non-blocking meta commit
+   * (the draft is only touched when one exists), so saving costs a single blocking DB commit.
+   */
+  function persistAfterSave() {
+    clearTimeout(draftTimer);
+    const hadDraft = !!lastDraftForm || !!app.getPref('draft', '');
+    lastDraftForm = '';
+    const entries = {};
+    const mem = nextLastUsed();
+    if (mem !== null) entries[LAST_USED_KEY] = mem;
+    if (hadDraft) entries.draft = '';
+    if (!Object.keys(entries).length) return;
+    const store = app.store;
+    const p = typeof store?.setMetaBatch === 'function'
+      ? store.setMetaBatch(entries)
+      : Promise.all(Object.entries(entries).map(([k, v]) => app.setPref(k, v)));
+    Promise.resolve(p).catch((e) => console.error('save prefs', e));
+  }
 
   // ------------------------------------------------------------ open / close
   function show(f, tx) {
@@ -344,7 +472,14 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       if (prefillTx && typeof prefillTx === 'object' && prefillTx.account) f.account = prefillTx.account;
     }
     show(f, null);
-    if (!prefillTx || !prefillTx.type) setTimeout(() => root.querySelector('.amount-input')?.focus({ preventScroll: true }), 260);
+    // Synchronous (no timer / rAF): when the sheet is warm this still runs inside the ＋ tap,
+    // so iOS Safari keeps the user-activation and opens the decimal keypad immediately.
+    if (!prefillTx || !prefillTx.type) focusAmount();
+  }
+  function focusAmount() {
+    const input = root.querySelector('.amount-input');
+    if (!input) return;
+    try { input.focus({ preventScroll: true }); } catch { input.focus(); }
   }
   function openEdit(tx) {
     if (!tx) return;
@@ -389,7 +524,19 @@ export function createEntrySheet(app, root, { onClose } = {}) {
   }
 
   // ------------------------------------------------------------ save / delete
-  async function save() {
+  /** 儲存並再記一筆: keep mode, date, accounts and category; clear the per-entry values. */
+  function resetForNext() {
+    form = {
+      ...form,
+      amount: '', in_amount: '', fee: '', note: '', shares: '', own_amount: '', split: false,
+      report_month: '', report_excluded: false,
+    };
+    editing = null;
+    initial = snapshot();
+    render();
+    focusAmount();
+  }
+  async function save({ again = false } = {}) {
     if (saving) return;
     let draft;
     try { draft = editing ? buildEditPatch() : buildDraft(); } catch (e) { showError(e.message); return; }
@@ -403,9 +550,15 @@ export function createEntrySheet(app, root, { onClose } = {}) {
         if (typeof ledger.addTransaction !== 'function') throw new Error('帳務引擎尚未提供 addTransaction');
         await ledger.addTransaction(app.store, draft);
       }
-      await rememberLastUsed();
+      persistAfterSave();
       const wasEdit = !!editing;
-      await close();
+      if (again && !wasEdit) {
+        saving = false;
+        resetForNext();
+        app.toast('已儲存，請繼續記下一筆', { id: 'entry-saved' });
+        return;
+      }
+      await close({ discardDraft: false });
       app.toast(wasEdit ? '已更新記錄' : '已記一筆');
     } catch (e) {
       console.error(e);
@@ -444,6 +597,8 @@ export function createEntrySheet(app, root, { onClose } = {}) {
   function setSaveBusy(b) {
     const btn = root.querySelector('[data-act="save"]');
     if (btn) { btn.disabled = b; btn.textContent = b ? '儲存中…' : '儲存'; }
+    const more = root.querySelector('#entry-save-more');
+    if (more) more.disabled = b;
   }
   function bindInput(el, key, { rerender = false, transform } = {}) {
     const handler = () => {
@@ -476,7 +631,66 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       class: `input ${cls}`, type: 'text', inputmode: 'decimal', autocomplete: 'off', enterkeyhint: 'done',
       placeholder: placeholder || '0', value: form[key] || '',
     });
-    return bindInput(el, key, { transform: (v) => v.replace(/[^\d.,\-]/g, '') });
+    return bindInput(el, key, { transform: (v) => v.replace(/[^\d.,+\-*/×÷＋－−＊／()（）\s]/g, '') });
+  }
+  /**
+   * Main amount field: decimal keypad input + ＋ − × ÷ ＝ chips and a live "= result" pill.
+   * Chips cancel mousedown so the input keeps focus (the iPhone keyboard stays up).
+   */
+  function amountField(label, cur) {
+    const input = amountInput('amount', '0', 'amount-input');
+    const preview = h('span', { class: 'calc-preview', 'aria-live': 'polite', hidden: true });
+    const updatePreview = () => {
+      const text = String(form?.amount ?? '');
+      if (!isAmountExpr(text)) { preview.hidden = true; preview.textContent = ''; return; }
+      const r = exprResult(text, cur);
+      preview.hidden = false;
+      preview.classList.toggle('error', !r.ok);
+      preview.textContent = r.ok ? `= ${r.value.toLocaleString('en-US', { maximumFractionDigits: 10 })}` : r.error;
+    };
+    const setAmount = (value) => {
+      input.value = value;
+      form.amount = value;
+      showError('');
+      scheduleDraft();
+      updatePreview();
+    };
+    /** Replace an arithmetic expression by its clean result. Returns false when it is invalid. */
+    const evaluateNow = ({ report = false } = {}) => {
+      const text = String(form?.amount ?? '');
+      if (!isAmountExpr(text)) return true;
+      const r = exprResult(text, cur);
+      if (!r.ok) { if (report) showError(`金額：${r.error}`); updatePreview(); return false; }
+      setAmount(String(r.value));
+      return true;
+    };
+    input.addEventListener('input', updatePreview);
+    input.addEventListener('blur', () => { if (form && !root.hidden && input.isConnected) evaluateNow(); });
+    const insertOp = (op) => {
+      const v = input.value;
+      const start = Number.isInteger(input.selectionStart) ? input.selectionStart : v.length;
+      const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : v.length;
+      const next = v.slice(0, start) + op + v.slice(end);
+      setAmount(next);
+      try { input.setSelectionRange(start + op.length, start + op.length); } catch { /* ignore */ }
+    };
+    const key = (text, aria, onTap, extra = '') => h('button', {
+      type: 'button', class: `calc-key${extra}`, tabindex: '-1', 'aria-label': aria, text,
+      on: {
+        mousedown: (e) => e.preventDefault(),
+        click: () => { onTap(); try { input.focus({ preventScroll: true }); } catch { input.focus(); } },
+      },
+    });
+    const bar = h('div', { class: 'calc-bar', role: 'group', 'aria-label': '金額計算' },
+      key('＋', '加', () => insertOp('+')),
+      key('−', '減', () => insertOp('-')),
+      key('×', '乘', () => insertOp('*')),
+      key('÷', '除', () => insertOp('/')),
+      key('＝', '計算結果', () => evaluateNow({ report: true }), ' calc-eq'));
+    updatePreview();
+    return h('div', { class: 'field amount-field' },
+      h('span', { class: 'field-label amount-label' }, h('span', { class: 'amount-label-text', text: label }), preview),
+      input, bar);
   }
   const acctOption = (a) => ({ value: a.name, label: `${a.icon || app.accountIcon(a)} ${a.name}${a.currency && String(a.currency).toUpperCase() !== 'TWD' ? `（${String(a.currency).toUpperCase()}）` : ''}` });
 
@@ -497,7 +711,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     const header = h('header', { class: 'sheet-header' },
       h('button', { type: 'button', class: 'sheet-btn left', text: '取消', on: { click: cancel } }),
       h('h2', { class: 'sheet-title', text: editing ? '編輯記錄' : '記一筆' }),
-      h('button', { type: 'button', class: 'sheet-btn right strong', 'data-act': 'save', text: '儲存', on: { click: save } }));
+      h('button', { type: 'button', class: 'sheet-btn right strong', 'data-act': 'save', text: '儲存', on: { click: () => save() } }));
 
     const body = h('div', { class: 'sheet-body' });
     body.appendChild(h('div', { class: 'seg accent-seg', role: 'tablist' },
@@ -512,7 +726,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
 
     if (f.mode === '支出' || f.mode === '收入') {
       const cur = app.currencyOf(f.account);
-      body.appendChild(field(`金額${cur !== 'TWD' ? `（${cur}）` : ''}`, amountInput('amount', '0', 'amount-input')));
+      body.appendChild(amountField(`金額${cur !== 'TWD' ? `（${cur}）` : ''}`, cur));
       body.appendChild(field('帳戶', select('account', acctOpts, { rerender: true, placeholder: accts.length ? undefined : '請先新增帳戶' })));
       const ms = mains(f.mode);
       const ss = subs(f.mode, f.main);
@@ -523,7 +737,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
         field('子分類', select('sub', ss, { placeholder: ss.length ? '（不指定）' : '（無）' }))));
     } else if (f.mode === '轉帳') {
       const fc = app.currencyOf(f.from_account); const tc = app.currencyOf(f.to_account);
-      body.appendChild(field(`轉出金額${fc !== 'TWD' ? `（${fc}）` : ''}`, amountInput('amount', '0', 'amount-input')));
+      body.appendChild(amountField(`轉出金額${fc !== 'TWD' ? `（${fc}）` : ''}`, isReceivableTransfer(f.from_account, f.to_account) ? undefined : fc));
       body.appendChild(h('div', { class: 'field-row' },
         field('轉出帳戶', select('from_account', acctOpts, { rerender: true, placeholder: '選擇' })),
         field('轉入帳戶', select('to_account', acctOpts, { rerender: true, placeholder: '選擇' }))));
@@ -540,7 +754,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
         type: 'button', class: `seg-btn${f.inv_dir === d ? ' active' : ''}`, text: d,
         on: { click: () => { form.inv_dir = d; scheduleDraft(); render(); } },
       }))));
-      body.appendChild(field(`${f.inv_dir === '買入' ? '投入金額' : '賣出所得'}${ccur !== 'TWD' ? `（${ccur}）` : ''}`, amountInput('amount', '0', 'amount-input')));
+      body.appendChild(amountField(`${f.inv_dir === '買入' ? '投入金額' : '賣出所得'}${ccur !== 'TWD' ? `（${ccur}）` : ''}`, ccur));
       const listId = 'ticker-list';
       const tickerInput = bindInput(h('input', {
         class: 'input', type: 'text', list: listId, autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false',
@@ -566,6 +780,13 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     body.appendChild(field('備註', bindInput(h('input', {
       class: 'input', type: 'text', placeholder: '（選填）', value: f.note || '', enterkeyhint: 'done', autocomplete: 'off',
     }), 'note')));
+
+    if (!editing) {
+      body.appendChild(h('button', {
+        type: 'button', class: 'btn btn-block entry-save-more', id: 'entry-save-more', text: '儲存並再記一筆',
+        on: { click: () => save({ again: true }) },
+      }));
+    }
 
     // Advanced
     const adv = h('details', { class: 'advanced' });

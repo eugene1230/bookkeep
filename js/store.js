@@ -1,4 +1,4 @@
-import { DEFAULT_CATEGORY_TREE, newUid } from "./domain.js";
+import { DEFAULT_CATEGORY_TREE, PORTABLE_FORMAT, SCHEMA_VERSION, newUid } from "./domain.js";
 import { normalizePortableBundle, serializePortableBundle } from "./portable.js";
 
 const schema = {
@@ -40,10 +40,96 @@ async function read(tx, names = tables) {
   return Object.fromEntries(entries);
 }
 
+const TABLE_ORDER = {
+  accounts: ["sort_order"],
+  projects: ["sort_order"],
+  categories: ["tx_type", "main_order", "sub_order"],
+  transactions: ["tx_date"],
+  recurring_transactions: ["next_due"],
+  securities: ["sort_order"],
+  market_history: ["record_date"],
+};
+const DATA_TABLES = Object.keys(TABLE_ORDER);
+
+function cmpField(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareTableRow(table, a, b) {
+  for (const key of TABLE_ORDER[table]) {
+    const cmp = cmpField(a[key] ?? "", b[key] ?? "");
+    if (cmp) return cmp;
+  }
+  return a.seq - b.seq;
+}
+
+function freezeRows(rows) {
+  for (const row of rows) Object.freeze(row);
+  return Object.freeze(rows);
+}
+
+function hydrateTable(table, rows) {
+  let ordered = true;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (table === "transactions" || table === "recurring_transactions") row.report_amount ??= null;
+    if (table === "categories") row.key = [row.tx_type, row.main, row.sub ?? ""].join("\0");
+    if (ordered && i && compareTableRow(table, rows[i - 1], row) > 0) ordered = false;
+    Object.freeze(row);
+  }
+  if (!ordered) rows.sort((a, b) => compareTableRow(table, a, b));
+  return Object.freeze(rows);
+}
+
+function ledgerMeta(rows) {
+  const entries = [];
+  for (const { key, value } of rows) {
+    if (typeof key === "string" && !key.startsWith("secret_")
+        && !["__proto__", "constructor", "prototype"].includes(key)) entries.push([key, String(value)]);
+  }
+  return Object.freeze(Object.fromEntries(entries));
+}
+
 function ledgerState(rows) {
-  const meta = Object.fromEntries(rows.meta.map(({ key, value }) => [key, value]));
-  const state = normalizePortableBundle(serializePortableBundle({ ...rows, meta }));
-  return { ...state, meta };
+  const state = { meta: ledgerMeta(rows.meta) };
+  for (const table of DATA_TABLES) state[table] = hydrateTable(table, rows[table]);
+  return state;
+}
+
+function canonicalizeChanges(handles, current, rows) {
+  // Empty tables let the portable validator check only the requested data stores.
+  const bundle = { format: PORTABLE_FORMAT, schema_version: SCHEMA_VERSION, meta: {} };
+  for (const table of DATA_TABLES) bundle[table] = rows[table] ?? [];
+  const normalized = normalizePortableBundle(bundle);
+  const next = { ...current, meta: ledgerMeta(rows.meta) };
+  for (const table of DATA_TABLES) {
+    if (!Object.hasOwn(rows, table)) continue;
+    const original = new Map(rows[table].map(row => [row.seq, row]));
+    const clean = normalized[table];
+    if (table === "categories") {
+      for (const row of clean) {
+        const old = original.get(row.seq);
+        if (old.key !== row.key) handles.categories.delete(old.key);
+      }
+    }
+    for (const row of clean) {
+      const old = original.get(row.seq);
+      if (Object.keys(old).length !== Object.keys(row).length
+          || Object.entries(row).some(([key, value]) => !Object.hasOwn(old, key) || !Object.is(old[key], value))) {
+        handles[table].put(row);
+      }
+    }
+    next[table] = freezeRows(clean);
+  }
+  for (const { key, value, ...extra } of rows.meta) {
+    if (typeof key !== "string" || !key) throw new Error("設定資料缺少有效識別欄位");
+    if (typeof value !== "string" || Object.keys(extra).length) handles.meta.put({ key, value: String(value) });
+  }
+  return next;
+}
+
+function needsDefaultCategories(rows) {
+  return !rows.categories.length && !rows.meta.some(row => row.key === initialized && row.value === "1");
 }
 
 function writeLedger(tx, state) {
@@ -105,7 +191,7 @@ export class LedgerStore {
   }
 
   _publish(state) {
-    this.state = state;
+    this.state = Object.freeze(state);
     this.loaded = true;
     this.revision = Number(state.meta.local_revision) || 0;
     for (const listener of this.listeners) {
@@ -125,27 +211,39 @@ export class LedgerStore {
   async loadAll() {
     return this._enqueue(async () => {
       await this.open();
-      const tx = this.db.transaction(tables, "readwrite");
-      const finished = complete(tx);
-      const rows = await read(tx);
-      const meta = tx.objectStore("meta");
-      if (!rows.categories.length && !rows.meta.some(row => row.key === initialized && row.value === "1")) {
-        const categories = tx.objectStore("categories");
-        let seq = 0;
-        for (const [tx_type, mains] of Object.entries(DEFAULT_CATEGORY_TREE)) {
-          mains.forEach(([main, subs], main_order) => {
-            for (const [sub_order, sub] of ["", ...subs].entries()) {
-              const row = { key: [tx_type, main, sub].join("\0"), seq: ++seq, tx_type, main, sub, main_order, sub_order };
-              categories.put(row);
-              rows.categories.push(row);
+      // Fast path: readonly transaction avoids WebKit IndexedDB write lock & fsync on every launch.
+      const roTx = this.db.transaction(tables, "readonly");
+      let rows = await read(roTx);
+      if (needsDefaultCategories(rows)) {
+        const rwTx = this.db.transaction(tables, "readwrite");
+        const finished = complete(rwTx);
+        finished.catch(() => {});
+        try {
+          rows = await read(rwTx);
+          if (needsDefaultCategories(rows)) {
+            const categories = rwTx.objectStore("categories");
+            let seq = 0;
+            for (const [tx_type, mains] of Object.entries(DEFAULT_CATEGORY_TREE)) {
+              mains.forEach(([main, subs], main_order) => {
+                for (const [sub_order, sub] of ["", ...subs].entries()) {
+                  const row = { key: [tx_type, main, sub].join("\0"), seq: ++seq, tx_type, main, sub, main_order, sub_order };
+                  categories.put(row);
+                  rows.categories.push(row);
+                }
+              });
             }
-          });
+            const marker = { key: initialized, value: "1" };
+            rwTx.objectStore("meta").put(marker);
+            rows.meta = rows.meta.filter(row => row.key !== initialized);
+            rows.meta.push(marker);
+          }
+          await finished;
+        } catch (error) {
+          try { rwTx.abort(); } catch { /* Already settled. */ }
+          await finished.catch(() => {});
+          throw error;
         }
-        meta.put({ key: initialized, value: "1" });
-        rows.meta = rows.meta.filter(row => row.key !== initialized);
-        rows.meta.push({ key: initialized, value: "1" });
       }
-      await finished;
       this._publish(ledgerState(rows));
       return this.state;
     });
@@ -161,7 +259,7 @@ export class LedgerStore {
       const handles = Object.fromEntries([...new Set([...names, "meta"])].map(name => [name, tx.objectStore(name)]));
       try {
         const metaRows = await request(handles.meta.getAll());
-        const meta = Object.fromEntries(metaRows.map(({ key, value }) => [key, value]));
+        const meta = ledgerMeta(metaRows);
         const persistedRevision = Number(meta.local_revision) || 0;
         const current = this.loaded && persistedRevision === this.revision
           ? { ...this.state, meta }
@@ -176,7 +274,7 @@ export class LedgerStore {
           handles.meta.put({ key: "sync_dirty", value: "1" });
         }
         const changed = tables.filter(name => Object.hasOwn(handles, name));
-        const next = ledgerState({ ...current, ...await read(tx, changed) });
+        const next = canonicalizeChanges(handles, current, await read(tx, changed));
         await finished;
         this._publish(next);
         return result;
@@ -244,6 +342,18 @@ export class LedgerStore {
     return this._write(["meta"], ({ meta }) => {
       meta.put({ key, value: String(value) });
     }, { markDirty: markDirty && !LOCAL_ONLY_META_KEYS.has(key) });
+  }
+
+  async setMetaBatch(entries, { markDirty = true } = {}) {
+    const updates = (Array.isArray(entries) ? entries : Object.entries(entries))
+      .filter(([, value]) => value !== undefined);
+    if (!updates.length) return;
+    return this._write(["meta"], ({ meta }) => {
+      for (const [key, value] of updates) {
+        if (value === null) meta.delete(key);
+        else meta.put({ key, value: String(value) });
+      }
+    }, { markDirty: markDirty && updates.some(([key]) => !LOCAL_ONLY_META_KEYS.has(key)) });
   }
 
   async recordBackupSuccess(expectedRevision, metadata) {

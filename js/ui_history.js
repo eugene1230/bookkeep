@@ -2,7 +2,7 @@
 import * as ledger from './ledger_engine.js';
 import { txCard, sortedTransactions } from './ui_home.js';
 
-const PAGE_SIZE = 500;
+const PAGE_SIZE = 50; // rows per page; 「載入更多」 reveals the next 50
 const SORTS = ['日期排序：由新到舊', '日期排序：由舊到新', '金額排序：由小到大', '金額排序：由大到小'];
 const TYPES = ['全部', '支出', '收入', '轉帳', '投資'];
 const SWIPE_OPEN = 228; // 3 action buttons x 76px
@@ -11,7 +11,7 @@ const SWIPE_THRESHOLD = 10;
 const currentMonth = () => new Date().toISOString().slice(0, 7);
 const ui = {
   query: '', month: null, monthPinned: false, type: '全部', account: '全部', sort: SORTS[0],
-  start: '', end: '', limit: PAGE_SIZE,
+  start: '', end: '', visibleLimit: PAGE_SIZE,
 };
 let openSwipe = null;
 
@@ -84,7 +84,7 @@ function applyParams(params) {
   ui.end = params.month ? '' : (params.end || '');
   ui.month = params.month || (params.start ? '全部' : '全部');
   ui.monthPinned = !!params.month;
-  ui.limit = PAGE_SIZE;
+  ui.visibleLimit = PAGE_SIZE;
   params.__consumed = true;
 }
 
@@ -208,7 +208,7 @@ export function render(app, root, params) {
   });
   let timer = null;
   const clearBtn = h('button', { type: 'button', class: 'btn btn-sm', text: '清除', hidden: !ui.query });
-  const update = () => { ui.limit = PAGE_SIZE; renderList(); clearBtn.hidden = !ui.query; };
+  const update = () => { ui.visibleLimit = PAGE_SIZE; renderList(); clearBtn.hidden = !ui.query; };
   input.addEventListener('input', () => {
     clearTimeout(timer);
     timer = setTimeout(() => { ui.query = input.value; update(); }, 250);
@@ -231,7 +231,7 @@ export function render(app, root, params) {
     const el = h('select', { class: 'select', 'aria-label': label },
       options.map((o) => (typeof o === 'string' ? h('option', { value: o, text: o, selected: o === value }) : h('option', { value: o.value, text: o.label, selected: o.value === value }))));
     el.value = value;
-    el.addEventListener('change', () => { onChange(el.value); ui.limit = PAGE_SIZE; renderList(); });
+    el.addEventListener('change', () => { onChange(el.value); ui.visibleLimit = PAGE_SIZE; renderList(); });
     return el;
   };
   const accountOpts = [{ value: '全部', label: '全部帳戶' }, ...app.accounts().map((a) => ({ value: a.name, label: `${a.name}${Number(a.hidden) ? '（隱藏）' : ''}` }))];
@@ -249,10 +249,10 @@ export function render(app, root, params) {
   function renderList() {
     closeSwipe();
     const { rows, searchingAllMonths } = runSearch(app);
-    const shown = rows.slice(0, ui.limit);
+    const shown = rows.slice(0, ui.visibleLimit);
     const chips = [];
     if (ui.start && ui.end) {
-      chips.push(h('button', { type: 'button', class: 'badge', text: `期間 ${ui.start.slice(5)}～${ui.end.slice(5)} ✕`, on: { click: () => { ui.start = ''; ui.end = ''; ui.month = currentMonth(); ui.monthPinned = false; app.rerender(); } } }));
+      chips.push(h('button', { type: 'button', class: 'badge', text: `期間 ${ui.start.slice(5)}～${ui.end.slice(5)} ✕`, on: { click: () => { ui.start = ''; ui.end = ''; ui.month = currentMonth(); ui.monthPinned = false; ui.visibleLimit = PAGE_SIZE; app.rerender(); } } }));
     }
     if (searchingAllMonths) chips.push(h('span', { class: 'badge', text: '🔍 搜尋全部月份' }));
     metaBox.replaceChildren(...[
@@ -280,10 +280,18 @@ export function render(app, root, params) {
     }
     const nodes = [list];
     if (rows.length > shown.length) {
+      const remaining = rows.length - shown.length;
       nodes.push(h('button', {
-        type: 'button', class: 'btn btn-block', style: { 'margin-top': '12px' },
-        text: `載入更多（剩 ${(rows.length - shown.length).toLocaleString('en-US')} 筆）`,
-        on: { click: () => { ui.limit += PAGE_SIZE; renderList(); } },
+        type: 'button', class: 'btn btn-block history-load-more',
+        text: `載入更多（還有 ${remaining.toLocaleString('en-US')} 筆）`,
+        on: {
+          click: () => {
+            const y = window.scrollY;
+            ui.visibleLimit += PAGE_SIZE;
+            renderList();
+            window.scrollTo(0, y); // keep the reading position; new rows appear below
+          },
+        },
       }));
     }
     listBox.replaceChildren(...nodes);

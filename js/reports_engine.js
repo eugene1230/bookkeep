@@ -1,12 +1,34 @@
 import { BASE_CURRENCY, RECEIVABLE_ACCOUNT_NAME, monthBounds, shiftDateIso } from "./domain.js";
 import { computeFifoAnalysis, investmentSummary, isSecurityRef } from "./investment_engine.js";
 
+const accountIndex = new WeakMap();
+const txSeqIndex = new WeakMap();
+const balancesCache = new WeakMap();
+
+function accountMap(state) {
+  let map = accountIndex.get(state);
+  if (!map) {
+    map = new Map(state.accounts.map(row => [row.name, row]));
+    accountIndex.set(state, map);
+  }
+  return map;
+}
+
+export function transactionsBySeq(state) {
+  let sorted = txSeqIndex.get(state);
+  if (!sorted) {
+    sorted = Object.freeze([...state.transactions].sort((a, b) => a.seq - b.seq));
+    txSeqIndex.set(state, sorted);
+  }
+  return sorted;
+}
+
 export function accountRate(state, accountName) {
-  return state.accounts.find(row => row.name === accountName)?.rate || 1;
+  return accountMap(state).get(accountName)?.rate || 1;
 }
 
 export function accountCurrency(state, accountName) {
-  return (state.accounts.find(row => row.name === accountName)?.currency || BASE_CURRENCY).trim().toUpperCase();
+  return (accountMap(state).get(accountName)?.currency || BASE_CURRENCY).trim().toUpperCase();
 }
 
 const sourceIndex = new WeakMap();
@@ -26,10 +48,12 @@ function receivableRate(state, tx) {
 }
 
 export function computeBalances(state) {
+  const cached = balancesCache.get(state);
+  if (cached) return { ...cached };
   const balances = new Map(state.accounts.map(row => [row.name, row.initial ?? 0]));
   const adjustments = (name, amount) => balances.set(name, (balances.get(name) ?? 0) + amount);
   // Desktop accumulates SQLite history in row order.
-  for (const tx of [...state.transactions].sort((a, b) => a.seq - b.seq)) {
+  for (const tx of transactionsBySeq(state)) {
     const fee = tx.fee ?? 0;
     if (tx.type === "收入" || tx.type === "支出") {
       if (tx.account) adjustments(tx.account, (tx.type === "收入" ? tx.amount : -tx.amount) - fee);
@@ -45,7 +69,9 @@ export function computeBalances(state) {
       if (tx.to_account && !isSecurityRef(tx.to_account)) adjustments(tx.to_account, (tx.in_amount ?? 0) - fee);
     }
   }
-  return Object.fromEntries(balances);
+  const result = Object.fromEntries(balances);
+  balancesCache.set(state, result);
+  return { ...result };
 }
 
 function cardCredits(state, balances) {

@@ -47,6 +47,10 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
   let catType = '支出';
   let isOpen = false;
   let swCaches = null; // Cache Storage names (bk-mobile-<hash>) for diagnostics
+  let swCachedFiles = null; // cached asset count in the ACTIVE bk-mobile cache only
+  let swExpectedFiles = 0; // PRECACHE_ASSETS length reported by the active worker (0 = unknown)
+  let swCacheComplete = null; // true / false from the active worker, null when unknown
+  let swPrecaching = false;
 
   // ------------------------------------------------------------ backup blob (pre-built so share() stays in the tap gesture)
   function buildBackupFile() {
@@ -188,8 +192,95 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
     app.lockScroll(false);
     onClose?.();
   }
+  /** Post a message to a service worker over a MessageChannel; resolves null on timeout or no reply. */
+  function swRequest(target, message, timeoutMs) {
+    return new Promise((resolve) => {
+      if (!target || typeof MessageChannel === 'undefined') { resolve(null); return; }
+      const ch = new MessageChannel();
+      const timer = setTimeout(() => { ch.port1.onmessage = null; resolve(null); }, timeoutMs);
+      ch.port1.onmessage = (ev) => { clearTimeout(timer); resolve(ev.data || null); };
+      try { target.postMessage(message, [ch.port2]); } catch { clearTimeout(timer); resolve(null); }
+    });
+  }
+  function applySwStatus(res) {
+    const d = app.diagnostics;
+    if (res.version) d.swVersion = res.version;
+    if (Number.isFinite(res.expectedCount)) { d.swExpectedCount = res.expectedCount; swExpectedFiles = res.expectedCount; }
+    if (Number.isFinite(res.cachedCount)) { d.swCachedCount = res.cachedCount; swCachedFiles = res.cachedCount; }
+    swCacheComplete = typeof res.complete === 'boolean' ? res.complete : null;
+    d.swCacheComplete = swCacheComplete;
+  }
   async function loadSwCaches() {
-    try { swCaches = 'caches' in window ? (await caches.keys()).filter((k) => k.startsWith('bk-mobile-')) : []; } catch { swCaches = []; }
+    try {
+      const controller = 'serviceWorker' in navigator ? navigator.serviceWorker.controller : null;
+      const res = controller ? await swRequest(controller, { type: 'CACHE_STATUS' }, 1500) : null;
+      let keys = [];
+      try { if ('caches' in window) keys = (await caches.keys()).filter((k) => k.startsWith('bk-mobile-')); } catch { keys = []; }
+      swCaches = keys;
+      if (res && res.type === 'CACHE_STATUS') { applySwStatus(res); return; }
+      // Fallback (older worker / not yet controlling): inspect only the active version's cache.
+      const d = app.diagnostics;
+      const active = (d.swVersion && keys.includes(d.swVersion)) ? d.swVersion : keys[keys.length - 1];
+      swCachedFiles = active ? (await (await caches.open(active)).keys()).length : 0;
+      swExpectedFiles = Number(d.swExpectedCount) || 0;
+      swCacheComplete = swExpectedFiles > 0 ? swCachedFiles >= swExpectedFiles : null;
+    } catch {
+      swCaches = [];
+      swCachedFiles = 0;
+      swCacheComplete = null;
+    }
+  }
+  function swCacheReady() {
+    if (swCacheComplete === true) return true;
+    return swCacheComplete !== false && swExpectedFiles > 0 && (swCachedFiles || 0) >= swExpectedFiles;
+  }
+  async function warmOfflineCache() {
+    if (swPrecaching) return;
+    if (!('serviceWorker' in navigator)) { app.toast('此瀏覽器不支援離線快取'); return; }
+    if (!navigator.onLine) {
+      await loadSwCaches();
+      render('diag');
+      app.toast(swCacheReady()
+        ? `目前已離線，離線快取完整（${swCachedFiles} / ${swExpectedFiles} 檔），可離線記帳`
+        : '目前離線且快取尚不完整，請連網後再試');
+      return;
+    }
+    swPrecaching = true;
+    render('diag');
+    try {
+      const reg = await navigator.serviceWorker.getRegistration('./') || await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      // A new deployment installs into its own version cache; repair below never mixes versions.
+      await reg.update().catch(() => {});
+      const target = navigator.serviceWorker.controller || reg.active;
+      if (!target) {
+        await loadSwCaches();
+        app.toast('離線快取安裝中，請重新開啟 App 一次');
+        return;
+      }
+      const res = await swRequest(target, { type: 'PRECACHE_NOW' }, 20000);
+      if (res && res.ok) {
+        applySwStatus(res);
+        app.diagnostics.swStatus = '離線快取已啟用';
+        const counts = `${res.cachedCount} / ${res.expectedCount} 檔`;
+        if (res.complete === false) app.toast(`離線快取仍不完整（${counts}），請稍後再試`);
+        else if (Number(res.repairedCount) > 0) app.toast(`已補齊 ${res.repairedCount} 檔（${counts}）`);
+        else app.toast(`離線快取已完整就緒（${counts}）`);
+      } else if (res && res.error) {
+        await loadSwCaches();
+        app.toast(`離線快取補齊失敗：${res.error}`);
+      } else {
+        await loadSwCaches();
+        app.toast(swCacheReady()
+          ? `離線快取已完整就緒（${swCachedFiles} / ${swExpectedFiles} 檔）`
+          : '已觸發快取更新，請重新開啟 App 確認');
+      }
+      if (reg.waiting) app.toast('有新版本待更新，請點「更新」後重新載入');
+    } catch (e) {
+      app.toast(`離線預載失敗：${e?.message || e}`);
+    } finally {
+      swPrecaching = false;
+      render('diag');
+    }
   }
   /** Re-render while open (called by main.js when the backup status changes). */
   function refresh() { if (isOpen && !root.hidden) render(); }
@@ -431,7 +522,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
         return h('button', {
           type: 'button', class: `theme-opt${id === current ? ' active' : ''}`, style: { background: t.colors.panel, color: t.colors.text },
           'aria-pressed': id === current ? 'true' : 'false',
-          on: { click: async () => { applyTheme(id); await app.setPref('mobile_theme', id); render('theme'); } },
+          on: { click: async () => { applyTheme(id); try { localStorage.setItem('bk_mobile_theme_cache', id); } catch { /* ignore */ } await app.setPref('mobile_theme', id); render('theme'); } },
         },
         h('span', { class: 'theme-name', text: `${t.name}${id === DEFAULT_THEME ? '（預設）' : ''}` }),
         h('span', { class: 'theme-swatches' }, ['bg', 'accent', 'income', 'expense'].map((k) => h('i', { style: { background: t.colors[k] } }))));
@@ -486,6 +577,11 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
       kv('儲存空間持久化', d.persisted === true ? '✅ 已啟用（不易被系統清除）' : d.persisted === 'unsupported' ? '此瀏覽器不支援' : d.persisted === false ? '⚠️ 未授權，請加入主畫面並定期備份' : '檢查中…'),
       kv('已使用空間', d.usage !== undefined ? `${fmtBytes(d.usage)}${d.quota ? ` / ${fmtBytes(d.quota)}` : ''}` : '—'),
       kv('離線快取（Service Worker）', d.swStatus || '—'),
+      kv('離線檔案快取', swCachedFiles === null
+        ? '檢查中…'
+        : swCacheReady()
+          ? `✅ 已就緒（${swCachedFiles} / ${swExpectedFiles || swCachedFiles} 檔）`
+          : `⚠️ 尚未完整快取（${swCachedFiles} / ${swExpectedFiles || '?'} 檔，請連網點下方按鈕補齊）`),
       h('div', { class: 'kv', id: 'diag-sw-version' }, h('span', { text: '快取版本' }),
         h('span', { class: 'v', text: d.swVersion || (swCaches && swCaches.length ? swCaches.join('、') : swCaches ? '尚未快取' : '檢查中…') })),
       kv('網路狀態', navigator.onLine ? '連線中' : '離線'),
@@ -495,7 +591,13 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
       kv('證券數', String(app.list('securities').length)),
       kv('定期規則', String(app.list('recurring_transactions').length || app.list('recurring').length)),
       kv('本機版本號（revision）', String(app.store.revision ?? '—')),
-      kv('資料格式', String(portable.PORTABLE_FORMAT || 'bookkeep-portable-v1'))));
+      kv('資料格式', String(portable.PORTABLE_FORMAT || 'bookkeep-portable-v1')),
+      h('button', {
+        type: 'button', class: 'btn btn-block', id: 'diag-precache-btn', style: { 'margin-top': '10px' },
+        disabled: swPrecaching,
+        text: swPrecaching ? '預載離線檔案中…' : '檢查並預載離線檔案',
+        on: { click: warmOfflineCache },
+      })));
 
     body.appendChild(h('p', { class: 'muted small', style: { 'text-align': 'center', margin: '8px 0 0' }, text: '記帳管理 Mobile · 帳本只存在這台 iPhone（IndexedDB）' }));
 
