@@ -11,7 +11,7 @@ const SWIPE_THRESHOLD = 10;
 const currentMonth = () => new Date().toISOString().slice(0, 7);
 const ui = {
   query: '', month: null, monthPinned: false, type: '全部', account: '全部', sort: SORTS[0],
-  start: '', end: '', visibleLimit: PAGE_SIZE,
+  start: '', end: '', visibleLimit: PAGE_SIZE, filterOpen: false,
 };
 let openSwipe = null;
 
@@ -82,7 +82,7 @@ function applyParams(params) {
   ui.account = params.account || '全部';
   ui.start = params.month ? '' : (params.start || '');
   ui.end = params.month ? '' : (params.end || '');
-  ui.month = params.month || (params.start ? '全部' : '全部');
+  ui.month = params.month || '全部';
   ui.monthPinned = !!params.month;
   ui.visibleLimit = PAGE_SIZE;
   params.__consumed = true;
@@ -173,17 +173,17 @@ function attachSwipe(card) {
   }, true);
 }
 
-function swipeRow(app, tx) {
+function swipeRow(app, tx, hideDate) {
   const { h } = app;
   const excluded = !!Number(tx.report_excluded);
   const more = h('button', {
     type: 'button', class: 'tx-more', 'aria-label': '更多動作', text: '⋯',
     on: { click: (e) => { e.stopPropagation(); closeSwipe(); showActions(app, tx); } },
   });
-  const card = txCard(app, tx, { extra: more });
+  const card = txCard(app, tx, { extra: more, hideDate });
   attachSwipe(card);
   const act = (cls, label, fn) => h('button', { type: 'button', class: cls, text: label, on: { click: (e) => { e.stopPropagation(); closeSwipe(); fn(); } } });
-  return h('div', { class: 'tx-wrap' },
+  return h('div', { class: 'tx-wrap ios-row' },
     h('div', { class: 'tx-actions' },
       act('act-copy', '複製', () => app.openEntry(tx)),
       act('act-exclude', excluded ? '恢復計入' : '不計報表', () => doToggleExclude(app, tx)),
@@ -199,7 +199,10 @@ export function render(app, root, params) {
   openSwipe = null;
 
   const listBox = h('div');
-  const metaBox = h('div', { class: 'result-meta' });
+  const metaBox = h('div', {
+    class: 'result-meta num', role: 'status', style: { 'margin-inline-start': 'auto', 'white-space': 'nowrap' },
+  });
+  const searchScope = h('span', { class: 'badge', text: '跨月搜尋中', hidden: true });
 
   // Search
   const input = h('input', {
@@ -225,41 +228,77 @@ export function render(app, root, params) {
 
   // Filters
   const months = [...new Set(app.list('transactions').map((t) => String(t.tx_date || '').slice(0, 7)).filter(Boolean))];
-  if (!months.includes(currentMonth())) months.push(currentMonth());
+  for (const month of [currentMonth(), ui.month]) {
+    if (month !== '全部' && !months.includes(month)) months.push(month);
+  }
   months.sort().reverse();
-  const mkSelect = (label, value, options, onChange) => {
-    const el = h('select', { class: 'select', 'aria-label': label },
+  const mkSelect = (key, label, options, onChange) => {
+    const value = ui[key];
+    const el = h('select', {
+      class: key === 'month' ? 'select chip-select' : 'select',
+      'aria-label': label, 'data-filter': key,
+    },
       options.map((o) => (typeof o === 'string' ? h('option', { value: o, text: o, selected: o === value }) : h('option', { value: o.value, text: o.label, selected: o.value === value }))));
     el.value = value;
-    el.addEventListener('change', () => { onChange(el.value); ui.visibleLimit = PAGE_SIZE; renderList(); });
+    el.addEventListener('change', () => { ui[key] = el.value; onChange?.(); update(); });
     return el;
   };
   const accountOpts = [{ value: '全部', label: '全部帳戶' }, ...app.accounts().map((a) => ({ value: a.name, label: `${a.name}${Number(a.hidden) ? '（隱藏）' : ''}` }))];
   if (ui.account !== '全部' && !accountOpts.some((o) => o.value === ui.account)) accountOpts.push({ value: ui.account, label: app.securityLabel(ui.account) });
-  root.appendChild(h('div', { class: 'filter-bar' },
-    mkSelect('月份', ui.month, [{ value: '全部', label: '全部月份' }, ...months.map((m) => ({ value: m, label: m }))],
-      (v) => { ui.month = v; ui.monthPinned = true; ui.start = ''; ui.end = ''; }),
-    mkSelect('類型', ui.type, TYPES.map((t) => ({ value: t, label: t === '全部' ? '全部類型' : t })), (v) => { ui.type = v; }),
-    mkSelect('帳戶', ui.account, accountOpts, (v) => { ui.account = v; }),
-    mkSelect('排序', ui.sort, SORTS.map((s) => ({ value: s, label: s.replace('排序：', ' ') })), (v) => { ui.sort = v; })));
+  const monthSelect = mkSelect('month', '月份',
+    [{ value: '全部', label: '全部月份' }, ...months],
+    () => { ui.monthPinned = true; ui.start = ''; ui.end = ''; });
+  const specs = [
+    ['type', '類型', TYPES.map((t) => ({ value: t, label: t === '全部' ? '全部類型' : t })), '全部'],
+    ['account', '帳戶', accountOpts, '全部'],
+    ['sort', '排序', SORTS.map((s) => ({ value: s, label: s.replace('排序：', ' ') })), SORTS[0]],
+  ].map(([key, label, options, defaultValue]) => ({ key, defaultValue, select: mkSelect(key, label, options) }));
+  const drawer = h('div', { class: 'filter-drawer filter-bar' }, specs.map(({ select }) => select));
+  const drawerSlot = h('div', { id: 'history-filter-drawer' });
+  const toggle = h('button', {
+    type: 'button', class: 'chip', id: 'history-filter-toggle', 'aria-controls': drawerSlot.id,
+    on: { click: () => { ui.filterOpen = !ui.filterOpen; syncDrawer(); } },
+  });
+  const chipBar = h('div', { class: 'chip-bar', id: 'history-chip-bar' }, monthSelect, toggle, metaBox);
+  const clearRange = () => { ui.start = ''; ui.end = ''; ui.month = currentMonth(); ui.monthPinned = false; };
+  root.append(chipBar, drawerSlot, searchScope, listBox);
 
-  root.appendChild(metaBox);
-  root.appendChild(listBox);
+  function syncDrawer() {
+    if (ui.filterOpen && !drawer.parentNode) drawerSlot.appendChild(drawer);
+    else if (!ui.filterOpen) drawer.remove();
+    const count = specs.filter(({ key, defaultValue }) => ui[key] !== defaultValue).length;
+    toggle.classList.toggle('active', ui.filterOpen || count > 0);
+    toggle.setAttribute('aria-expanded', String(ui.filterOpen));
+    toggle.textContent = count ? `篩選 (${count})` : '篩選';
+  }
+
+  function renderChips() {
+    monthSelect.value = ui.month;
+    for (const { key, select } of specs) select.value = ui[key];
+    syncDrawer();
+    chipBar.querySelectorAll('.history-clear-filter').forEach((chip) => chip.remove());
+    const addClear = (text, clear) => {
+      metaBox.before(h('button', {
+        type: 'button', class: 'chip history-clear-filter', text,
+        on: { click: () => { clear(); update(); toggle.focus(); } },
+      }));
+    };
+    for (const { key, defaultValue, select } of specs) {
+      if (ui[key] !== defaultValue) {
+        const label = key === 'account' ? app.securityLabel(ui[key]) : select.selectedOptions[0]?.textContent || ui[key];
+        addClear(`${label} ✕`, () => { ui[key] = defaultValue; });
+      }
+    }
+    if (ui.start && ui.end) addClear(`期間 ${ui.start.slice(5)}～${ui.end.slice(5)} ✕`, clearRange);
+  }
 
   function renderList() {
     closeSwipe();
     const { rows, searchingAllMonths } = runSearch(app);
     const shown = rows.slice(0, ui.visibleLimit);
-    const chips = [];
-    if (ui.start && ui.end) {
-      chips.push(h('button', { type: 'button', class: 'badge', text: `期間 ${ui.start.slice(5)}～${ui.end.slice(5)} ✕`, on: { click: () => { ui.start = ''; ui.end = ''; ui.month = currentMonth(); ui.monthPinned = false; ui.visibleLimit = PAGE_SIZE; app.rerender(); } } }));
-    }
-    if (searchingAllMonths) chips.push(h('span', { class: 'badge', text: '🔍 搜尋全部月份' }));
-    metaBox.replaceChildren(...[
-      h('span', { class: 'num', text: `共 ${rows.length.toLocaleString('en-US')} 筆${rows.length > shown.length ? `，顯示前 ${shown.length.toLocaleString('en-US')} 筆` : ''}` }),
-      h('span', { style: { display: 'flex', gap: '6px', 'flex-wrap': 'wrap' } }, chips),
-      searchingAllMonths && ui.month !== '全部' ? h('span', { class: 'small muted', style: { width: '100%' }, text: `清除搜尋即回到 ${ui.month}` }) : null,
-    ].filter(Boolean));
+    renderChips();
+    metaBox.textContent = `共 ${rows.length.toLocaleString('en-US')} 筆`;
+    searchScope.hidden = !searchingAllMonths;
 
     if (!rows.length) {
       listBox.replaceChildren(h('div', { class: 'empty' },
@@ -267,18 +306,37 @@ export function render(app, root, params) {
         ui.query ? null : h('button', { type: 'button', class: 'btn btn-primary', text: '記一筆', on: { click: () => app.openEntry() } })));
       return;
     }
-    const list = h('div', { class: 'tx-list' });
     const byDate = ui.sort === SORTS[0] || ui.sort === SORTS[1];
-    let lastDate = '';
-    for (const tx of shown) {
-      if (byDate && tx.tx_date !== lastDate) {
-        lastDate = tx.tx_date;
-        const wd = '日一二三四五六'[new Date(`${tx.tx_date}T00:00:00`).getDay()] || '';
-        list.appendChild(h('div', { class: 'tx-day' }, h('span', { text: `${tx.tx_date}（${wd}）` })));
+    const transactionList = (items) => h('div', { class: 'ios-group tx-list' }, items.map((tx) => swipeRow(app, tx, byDate)));
+    const nodes = [];
+    if (byDate) {
+      const days = new Map();
+      for (const tx of shown) {
+        if (!days.has(tx.tx_date)) days.set(tx.tx_date, { items: [], count: 0, net: 0, hasCashFlow: false });
+        days.get(tx.tx_date).items.push(tx);
       }
-      list.appendChild(swipeRow(app, tx));
+      for (const tx of rows) {
+        const day = days.get(tx.tx_date);
+        if (!day) continue;
+        day.count += 1;
+        if (tx.type !== '收入' && tx.type !== '支出') continue;
+        const amount = (Number(tx.amount) || 0) * app.rateOf(tx.account);
+        day.net += tx.type === '收入' ? amount : -amount;
+        day.hasCashFlow = true;
+      }
+      for (const [date, day] of days) {
+        const wd = '日一二三四五六'[new Date(`${date}T00:00:00`).getDay()] || '';
+        nodes.push(h('section', { class: 'history-day' },
+          h('div', { class: 'tx-day' },
+            h('span', { text: `${date.slice(5).replace('-', '/')}（${wd}）` }),
+            h('span', { class: 'num history-day-net',
+              text: day.hasCashFlow ? app.money(day.net, 'TWD', { sign: true }) : `${day.count} 筆`,
+            })),
+          transactionList(day.items)));
+      }
+    } else {
+      nodes.push(transactionList(shown));
     }
-    const nodes = [list];
     if (rows.length > shown.length) {
       const remaining = rows.length - shown.length;
       nodes.push(h('button', {

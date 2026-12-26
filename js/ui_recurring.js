@@ -263,7 +263,9 @@ function ruleRow(app, r, { due, redraw }) {
     type: 'checkbox', class: 'rec-toggle', role: 'switch', 'aria-label': `${active ? '暫停' : '啟用'}「${r.name || '定期交易'}」`,
   });
   toggle.checked = active;
-  const toggleWrap = h('label', { class: 'switch', on: { click: (e) => e.stopPropagation() } }, toggle, h('span'));
+  const toggleWrap = h('label', {
+    class: 'switch', style: { height: '44px' }, on: { click: (e) => e.stopPropagation() },
+  }, toggle, h('span', { style: { inset: '6px 0' } }));
   toggle.addEventListener('change', async () => {
     try {
       await rec.toggleRecurringActive(app.store, r.seq, toggle.checked);
@@ -273,8 +275,15 @@ function ruleRow(app, r, { due, redraw }) {
   });
   const edit = () => ruleFormModal(app, r, { onDone: redraw });
   return h('div', {
-    class: `rec-row${active ? '' : ' paused'}${due ? ' due' : ''}`, 'data-seq': String(r.seq), role: 'button', tabindex: '0',
-    on: { click: edit, keydown: (e) => { if (e.key === 'Enter') edit(); } },
+    class: `rec-row ios-row${active ? '' : ' paused'}${due ? ' due' : ''}`, 'data-seq': String(r.seq), role: 'button', tabindex: '0',
+    on: {
+      click: edit,
+      keydown: (e) => {
+        if (e.target !== e.currentTarget || !['Enter', ' '].includes(e.key)) return;
+        e.preventDefault();
+        edit();
+      },
+    },
   },
   h('div', { class: 'rec-main' },
     h('div', { class: 'rec-line1' },
@@ -285,7 +294,7 @@ function ruleRow(app, r, { due, redraw }) {
       h('span', { class: `rec-due${due ? ' accent' : ''}`, text: active ? `下次 ${r.next_due || '—'}` : '已暫停' }))),
   h('div', { class: 'rec-side' },
     due && active ? h('button', {
-      type: 'button', class: 'btn btn-sm btn-primary rec-confirm', text: '確認入帳',
+      type: 'button', class: 'btn btn-sm btn-primary rec-confirm', text: '確認入帳', style: { 'min-height': '44px' },
       on: { click: (e) => { e.stopPropagation(); confirmRecurringModal(app, r, { onDone: redraw }); } },
     }) : null,
     toggleWrap));
@@ -304,21 +313,16 @@ function renderSheet(app, root, close, redraw) {
     h('button', { type: 'button', class: 'sheet-btn right strong', id: 'rec-add', text: '＋ 新增', on: { click: () => ruleFormModal(app, null, { onDone: redraw }) } }));
   const body = h('div', { class: 'sheet-body' });
   if (!rows.length) {
-    body.appendChild(h('div', { class: 'card empty' },
-      h('div', { text: '還沒有定期交易' }),
-      h('div', { class: 'small', text: '房租、薪水、訂閱等固定收支，到期時可在首頁一鍵確認入帳。' }),
-      h('div', { class: 'btn-row', style: { 'justify-content': 'center', 'margin-top': '12px' } },
-        h('button', { type: 'button', class: 'btn btn-primary', text: '新增定期交易', on: { click: () => ruleFormModal(app, null, { onDone: redraw }) } }))));
+    body.appendChild(h('div', { class: 'ios-group empty', text: '還沒有定期交易' }));
   } else {
     const due = activeRows.filter((r) => dueSeqs.has(Number(r.seq)));
     const upcoming = activeRows.filter((r) => !dueSeqs.has(Number(r.seq)));
-    const section = (id, title, list, isDue) => (list.length ? h('section', { class: 'settings-group rec-group', id: `rec-${id}` },
+    const section = (id, title, list, isDue) => (list.length ? h('section', { class: 'rec-group', id: `rec-${id}` },
       h('h3', { text: `${title}（${list.length}）` }),
-      h('div', { class: 'rec-list' }, list.map((r) => ruleRow(app, r, { due: isDue, redraw })))) : null);
+      h('div', { class: 'ios-group rec-list' }, list.map((r) => ruleRow(app, r, { due: isDue, redraw })))) : null);
     for (const el of [section('due', '到期待確認', due, true), section('active', '啟用中', upcoming, false), section('paused', '已暫停', paused, false)]) {
       if (el) body.appendChild(el);
     }
-    body.appendChild(h('p', { class: 'muted small', style: { 'text-align': 'center', margin: '4px 0 0' }, text: '點選規則可編輯或刪除；右側開關可暫停／啟用。' }));
   }
   root.replaceChildren(header, body);
   body.scrollTop = prev;

@@ -57,7 +57,7 @@ export function sortedTransactions(app) {
   });
 }
 
-export function txCard(app, tx, { onTap, extra } = {}) {
+export function txCard(app, tx, { onTap, extra, hideDate = false } = {}) {
   const { h } = app;
   const d = app.txDisplay(tx);
   const note = String(tx.note || '').trim();
@@ -80,7 +80,7 @@ export function txCard(app, tx, { onTap, extra } = {}) {
       tx.report_month && tx.type === '支出' ? h('span', { class: 'tag', text: `歸屬 ${tx.report_month}` }) : null,
       Number(tx.receivable_amount) > 0 ? h('span', { class: 'tag', text: '代墊' }) : null,
       Number(tx.report_excluded) ? h('span', { class: 'tag', text: '不計' }) : null,
-      h('span', { class: 'num', text: String(tx.tx_date || '').slice(5) }))),
+      hideDate ? null : h('span', { class: 'num', text: String(tx.tx_date || '').slice(5) }))),
   extra || null);
 }
 
@@ -135,29 +135,33 @@ function cashflowCard(app) {
   if (!curs.includes(ui.cfCur)) ui.cfCur = curs[0] || 'TWD';
   const cur = ui.cfCur;
   const cf = data[cur] || { current: 0, income: 0, expense: 0, projected: 0, points: [], events: [] };
-  const card = h('section', { class: 'card cashflow-card home-card', id: 'home-cashflow' },
+  const controls = h('div', { class: 'cf-inline-controls' },
+    h('div', { class: 'seg compact cf-days' }, CF_DAYS.map((d) => h('button', {
+      type: 'button', class: `seg-btn${d === ui.cfDays ? ' active' : ''}`, text: `${d}天`, 'data-days': String(d),
+      'aria-pressed': d === ui.cfDays ? 'true' : 'false',
+      on: { click: () => { ui.cfDays = d; app.rerender(); } },
+    }))),
+    curs.length > 1 ? h('div', { class: 'chip-row cf-curs' }, curs.map((c) => h('button', {
+      type: 'button', class: `chip${c === cur ? ' active' : ''}`, text: c === 'TWD' ? '台幣' : c, 'data-cur': c,
+      on: { click: () => { ui.cfCur = c; app.rerender(); } },
+    }))) : null);
+  const card = h('section', { class: 'card cashflow-card home-card', id: 'home-cashflow', 'aria-label': '未來現金流' },
     h('div', { class: 'card-head cf-head' },
-      h('h3', { class: 'card-title', text: '未來現金流' }),
-      h('div', { class: 'cf-inline-controls' },
-        h('div', { class: 'seg compact cf-days' }, CF_DAYS.map((d) => h('button', {
-          type: 'button', class: `seg-btn${d === ui.cfDays ? ' active' : ''}`, text: `${d}天`, 'data-days': String(d),
-          on: { click: () => { ui.cfDays = d; app.rerender(); } },
-        }))),
-        curs.length > 1 ? h('div', { class: 'chip-row cf-curs' }, curs.map((c) => h('button', {
-          type: 'button', class: `chip${c === cur ? ' active' : ''}`, text: c === 'TWD' ? '台幣' : c, 'data-cur': c,
-          on: { click: () => { ui.cfCur = c; app.rerender(); } },
-        }))) : null)));
+      h('div', { class: 'cf-hero' },
+        h('div', { class: 'cf-hero-label', text: `${ui.cfDays} 天後預計餘額` }),
+        error ? null : h('div', { class: `cf-projected ${cf.projected < 0 ? 'expense' : ''}`, text: app.money(cf.projected, cur) })),
+      controls));
   if (error) {
     card.appendChild(h('div', { class: 'sheet-error', text: `現金流計算失敗：${error}` }));
     return card;
   }
-  card.appendChild(h('div', { class: 'cf-hero cf-hero-inline' },
-    h('div', { class: 'stat-label', text: `${ui.cfDays} 天後預計餘額` }),
-    h('div', { class: `cf-projected ${cf.projected < 0 ? 'expense' : ''}`, text: app.money(cf.projected, cur) })));
-  card.appendChild(h('div', { class: 'trend-summary cf-stats' },
-    h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '目前' }), h('div', { class: 'stat-value', text: app.money(cf.current, cur) })),
-    h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '預計流入' }), h('div', { class: 'stat-value income', text: app.money(cf.income, cur) })),
-    h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '預計流出' }), h('div', { class: 'stat-value expense', text: app.money(cf.expense, cur) }))));
+  // One calm summary line instead of three grey boxes (each part stays a .stat span).
+  const stat = (label, value, cls = '') => h('span', { class: 'stat' },
+    h('span', { class: 'stat-label', text: label }), h('span', { class: `stat-value ${cls}`, text: value }));
+  card.appendChild(h('div', { class: 'cf-stats' },
+    stat('目前', app.money(cf.current, cur)),
+    stat('流入', `+${app.money(cf.income, cur)}`, 'income'),
+    stat('流出', `-${app.money(cf.expense, cur)}`, 'expense')));
   const chart = h('div', { class: 'cf-chart' });
   card.appendChild(chart);
   renderLineChart(chart, {
@@ -165,7 +169,7 @@ function cashflowCard(app) {
     color: cf.projected < 0 ? 'var(--expense)' : 'var(--accent)',
     formatValue: (v) => app.money(v, cur, { mask: false }),
     privacyMode: app.privacy,
-    height: 92,
+    height: 120,
     compact: true,
   });
   const events = cf.events.slice().sort((a, b) => a.date.localeCompare(b.date));
@@ -318,19 +322,17 @@ function pendingCard(app) {
     ...due.map((data) => ({ kind: 'recurring', data })),
     ...recv.map((data) => ({ kind: 'receivable', data })),
   ];
-  const card = h('section', { class: 'card pending-card home-card', id: 'home-pending' },
+  const card = h('section', { class: `card pending-card home-card${allItems.length ? '' : ' is-empty'}`, id: 'home-pending' },
     h('div', { class: 'card-head' },
       h('h3', { class: 'card-title', text: `待處理${allItems.length ? `（${allItems.length}）` : ''}` }),
+      allItems.length ? null : h('span', { class: 'muted small pending-empty ellipsis', text: '目前沒有待處理項目' }),
       h('div', { class: 'pending-head-actions' },
         allItems.length > HOME_PENDING_MAX ? h('button', {
           type: 'button', class: 'card-link pending-more', text: `全部 ${allItems.length} 筆 ›`,
           on: { click: () => openAllPendingModal(app, allItems) },
         }) : null,
-        h('button', { type: 'button', class: 'btn btn-sm', id: 'open-recurring', text: '定期管理', on: { click: () => openRecurringManager(app) } }))));
-  if (!allItems.length) {
-    card.appendChild(h('div', { class: 'muted small pending-empty', text: '目前沒有到期的定期交易或未收齊的待收款。' }));
-    return card;
-  }
+        h('button', { type: 'button', class: 'btn btn-sm btn-quiet', id: 'open-recurring', text: '定期管理', on: { click: () => openRecurringManager(app) } }))));
+  if (!allItems.length) return card;
   // Show only the top 1 urgent item inline on Home so the single-screen layout
   // never overflows on any iPhone (remaining items open in the 全部 modal).
   const shown = allItems.slice(0, HOME_PENDING_MAX);
@@ -352,34 +354,60 @@ export function render(app, root) {
 
   const wrap = h('div', { class: 'home-screen' });
 
-  // Compact toolbar + period nav
-  const curSel = h('select', { class: 'select', 'aria-label': '報表幣別' },
-    reportCurrencyOptions(app).map((o) => h('option', { value: o.value, text: o.label, selected: o.value === ui.currency })));
-  curSel.addEventListener('change', () => { ui.currency = curSel.value; app.rerender(); });
-  wrap.appendChild(h('div', { class: 'toolbar home-toolbar' },
-    h('div', { class: 'seg compact' }, PERIODS.map((p) => h('button', {
-      type: 'button', class: `seg-btn${p === ui.mode ? ' active' : ''}`, text: p,
+  // ONE compact row: ‹ period ▾ ›  ·  currency pill. The period label opens a 日/週/月/年 popover.
+  const pop = h('div', { class: 'period-pop', role: 'dialog', 'aria-label': '期間單位', hidden: true },
+    h('div', { class: 'seg compact period-mode-seg', role: 'tablist' }, PERIODS.map((p) => h('button', {
+      type: 'button', class: `seg-btn${p === ui.mode ? ' active' : ''}`, role: 'tab', 'aria-selected': p === ui.mode ? 'true' : 'false', text: p,
+      'data-period': p,
       on: { click: () => { ui.mode = p; ui.offset = 0; app.rerender(); } },
     }))),
-    curSel));
+    ui.offset !== 0 ? h('button', {
+      type: 'button', class: 'btn btn-sm btn-quiet period-reset', text: '回到本期',
+      on: { click: () => { ui.offset = 0; app.rerender(); } },
+    }) : null);
+  let closePop = null;
+  const setPop = (open) => {
+    pop.hidden = !open;
+    labelBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (closePop) { document.removeEventListener('pointerdown', closePop, true); closePop = null; }
+    if (open) {
+      closePop = (e) => { if (!pop.isConnected || (!pop.contains(e.target) && !labelBtn.contains(e.target))) setPop(false); };
+      document.addEventListener('pointerdown', closePop, true);
+    }
+  };
+  const labelBtn = h('button', {
+    type: 'button', class: 'period-label', 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-label': `${range.label}（切換日／週／月／年）`,
+    on: { click: () => setPop(pop.hidden) },
+  }, h('span', { class: 'period-label-text ellipsis', text: range.label }), h('span', { class: 'period-caret', 'aria-hidden': 'true', text: '▾' }));
+  const multiCurrency = !!ui.currency || app.accounts().some((a) => a.currency && !['TWD', 'NTD'].includes(String(a.currency).toUpperCase()));
+  let curSel = null;
+  if (multiCurrency) {
+    curSel = h('select', { class: 'select cur-select', 'aria-label': '報表幣別' },
+      reportCurrencyOptions(app).map((o) => h('option', { value: o.value, text: o.value ? o.value : '台幣換算', selected: o.value === ui.currency })));
+    curSel.value = ui.currency;
+    curSel.addEventListener('change', () => { ui.currency = curSel.value; app.rerender(); });
+  }
+  wrap.appendChild(h('div', { class: 'home-topbar' },
+    h('div', { class: 'home-period' },
+      h('button', { type: 'button', class: 'icon-btn period-step', 'aria-label': '上一期', text: '‹', on: { click: () => { ui.offset -= 1; app.rerender(); } } }),
+      labelBtn,
+      h('button', { type: 'button', class: 'icon-btn period-step', 'aria-label': '下一期', text: '›', on: { click: () => { ui.offset += 1; app.rerender(); } } })),
+    curSel,
+    pop));
 
-  wrap.appendChild(h('div', { class: 'period-nav home-period-nav' },
-    h('button', { type: 'button', class: 'icon-btn', 'aria-label': '上一期', text: '‹', style: { 'font-size': '24px' }, on: { click: () => { ui.offset -= 1; app.rerender(); } } }),
-    h('button', { type: 'button', class: 'period-label', text: range.label, on: { click: () => { ui.offset = 0; app.rerender(); } } }),
-    h('button', { type: 'button', class: 'icon-btn', 'aria-label': '下一期', text: '›', style: { 'font-size': '24px' }, on: { click: () => { ui.offset += 1; app.rerender(); } } })));
-
-  // Compact single-screen Hero
+  // Clean single-screen Hero
+  const toHistory = (type) => app.navigate('history', { type, start: range.start, end: range.end, month: range.month || '', resetScroll: true });
   wrap.appendChild(h('section', { class: 'hero home-hero' },
     h('div', { class: 'home-hero-top' },
       h('span', { class: 'hero-label', text: `${ui.mode === '日' ? '本日' : ui.mode === '週' ? '本週' : ui.mode === '月' ? '本月' : '本年'}結餘${ui.currency ? `（${ui.currency}）` : ''}` }),
       h('span', { class: 'hero-sub', text: basis === '歸屬月份' ? '依歸屬月份' : '依實際收付' })),
     h('div', { class: `hero-value ${balance < 0 ? 'expense' : ''}`, text: app.money(balance, dispCur) }),
     err ? h('div', { class: 'sheet-error', text: `計算失敗：${err}` }) : null,
-    h('div', { class: 'stat-grid' },
-      h('button', { type: 'button', class: 'stat', style: { 'text-align': 'left' }, on: { click: () => app.navigate('history', { type: '收入', start: range.start, end: range.end, month: range.month || '', resetScroll: true }) } },
-        h('div', { class: 'stat-label', text: '收入' }), h('div', { class: 'stat-value income', text: app.money(sum.income, dispCur) })),
-      h('button', { type: 'button', class: 'stat', style: { 'text-align': 'left' }, on: { click: () => app.navigate('history', { type: '支出', start: range.start, end: range.end, month: range.month || '', resetScroll: true }) } },
-        h('div', { class: 'stat-label', text: '支出' }), h('div', { class: 'stat-value expense', text: app.money(sum.expense, dispCur) })))));
+    h('div', { class: 'inline-stats' },
+      h('button', { type: 'button', class: 'stat inline-stat', 'data-stat': 'income', on: { click: () => toHistory('收入') } },
+        h('span', { class: 'stat-label', text: '收入' }), h('span', { class: 'stat-value income', text: app.money(sum.income, dispCur) })),
+      h('button', { type: 'button', class: 'stat inline-stat', 'data-stat': 'expense', on: { click: () => toHistory('支出') } },
+        h('span', { class: 'stat-label', text: '支出' }), h('span', { class: 'stat-value expense', text: app.money(sum.expense, dispCur) })))));
 
   // When brand-new empty ledger, show compact 1-line import shortcut instead of pushing down the screen.
   if (!app.list('transactions').length) {

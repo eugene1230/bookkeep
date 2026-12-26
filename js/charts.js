@@ -72,7 +72,16 @@ export function renderDonutChart(container, {
 function attachScrub(svg, { count, xAt, width, height, readout, describe, onTap }) {
   const line = svgEl('line', { x1: 0, x2: 0, y1: 4, y2: height - 22, class: 'chart-crosshair', visibility: 'hidden' });
   svg.appendChild(line);
-  let start = null; let moved = false; let active = -1;
+  let start = null; let moved = false; let active = -1; let idleTimer = null;
+  // The readout floats over the chart and stays hidden until the user scrubs.
+  const idleLater = (ms = 1600) => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      readout.hidden = true; readout.classList.remove('active'); readout.classList.add('is-idle');
+      line.setAttribute('visibility', 'hidden');
+      svg.dispatchEvent(new CustomEvent('scrubend'));
+    }, ms);
+  };
   const indexFromEvent = (e) => {
     const rect = svg.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width) * width;
@@ -85,7 +94,10 @@ function attachScrub(svg, { count, xAt, width, height, readout, describe, onTap 
     const x = xAt(i);
     line.setAttribute('x1', x); line.setAttribute('x2', x);
     line.setAttribute('visibility', 'visible');
+    clearTimeout(idleTimer);
     readout.textContent = describe(i);
+    readout.hidden = false;
+    readout.classList.remove('is-idle');
     readout.classList.add('active');
     svg.dispatchEvent(new CustomEvent('scrub', { detail: { index: i } }));
   };
@@ -102,9 +114,10 @@ function attachScrub(svg, { count, xAt, width, height, readout, describe, onTap 
   svg.addEventListener('pointerup', (e) => {
     if (start && !moved && onTap && count) onTap(indexFromEvent(e));
     start = null;
+    if (count) idleLater();
   });
-  svg.addEventListener('pointercancel', () => { start = null; });
-  svg.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') start = null; });
+  svg.addEventListener('pointercancel', () => { start = null; if (count) idleLater(); });
+  svg.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { start = null; if (count) idleLater(400); } });
   return { show, get active() { return active; } };
 }
 
@@ -118,7 +131,10 @@ function xLabelIndices(n, want = 5) {
 function chartShell(container, cls, emptyText, hasData) {
   container.replaceChildren();
   const wrap = htmlEl('div', `chart ${cls}`);
-  const readout = htmlEl('div', 'chart-readout', hasData ? '左右滑動查看數值' : emptyText);
+  // Idle: hidden (no reserved height). Empty: shows the empty text inline.
+  const readout = htmlEl('div', `chart-readout${hasData ? ' is-idle' : ' is-empty'}`, hasData ? '' : emptyText);
+  readout.setAttribute('aria-live', 'polite');
+  readout.hidden = hasData;
   wrap.appendChild(readout);
   container.appendChild(wrap);
   return { wrap, readout };
@@ -168,6 +184,7 @@ export function renderBarChart(container, {
     onTap: onBarClick ? (i) => onBarClick(series[i], i) : null,
   });
   svg.addEventListener('scrub', (e) => bars.forEach((b, i) => b.classList.toggle('dim', i !== e.detail.index)));
+  svg.addEventListener('scrubend', () => bars.forEach((b) => b.classList.remove('dim')));
   return { svg, scrub };
 }
 
@@ -203,5 +220,6 @@ export function renderLineChart(container, { points = [], color = 'var(--accent)
     const i = e.detail.index;
     dot.setAttribute('cx', xAt(i)); dot.setAttribute('cy', y(vals[i])); dot.setAttribute('visibility', 'visible');
   });
+  svg.addEventListener('scrubend', () => dot.setAttribute('visibility', 'hidden'));
   return { svg, scrub };
 }

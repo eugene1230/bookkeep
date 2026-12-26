@@ -121,6 +121,14 @@ export function createEntrySheet(app, root, { onClose } = {}) {
   let initial = '';
   let draftTimer = null;
   let saving = false;
+  // On-demand calculator keypad: 'amount' while the hero amount is active, otherwise null (hidden).
+  let keypadTarget = null;
+  let calc = null; // live refs of the current amount hero (rebuilt by render)
+  let keypadEl = null;
+  let advOpen = false;
+  const touchUI = () => {
+    try { return !!(window.matchMedia?.('(pointer: coarse)').matches || navigator.maxTouchPoints > 0); } catch { return false; }
+  };
 
   // ------------------------------------------------------------ data helpers
   const names = (arr) => (arr || []).map((x) => (typeof x === 'string' ? x : x?.name ?? x?.main ?? x?.sub ?? '')).filter(Boolean);
@@ -453,10 +461,12 @@ export function createEntrySheet(app, root, { onClose } = {}) {
   }
 
   // ------------------------------------------------------------ open / close
-  function show(f, tx) {
+  function show(f, tx, { keypad = null } = {}) {
     form = f;
     editing = tx || null;
     initial = snapshot();
+    keypadTarget = keypad;
+    advOpen = false;
     root.hidden = false;
     app.lockScroll(true);
     render();
@@ -471,25 +481,26 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       applyLastUsed(f.mode);
       if (prefillTx && typeof prefillTx === 'object' && prefillTx.account) f.account = prefillTx.account;
     }
-    show(f, null);
-    // Synchronous (no timer / rAF): when the sheet is warm this still runs inside the ＋ tap,
-    // so iOS Safari keeps the user-activation and opens the decimal keypad immediately.
+    show(f, null, { keypad: 'amount' });
+    // Synchronous (no timer / rAF): when the sheet is warm this still runs inside the ＋ tap.
+    // Touch devices use the built-in keypad (no native keyboard); desktop keeps a typeable focus.
     if (!prefillTx || !prefillTx.type) focusAmount();
   }
   function focusAmount() {
     const input = root.querySelector('.amount-input');
-    if (!input) return;
+    if (!input || touchUI()) return;
     try { input.focus({ preventScroll: true }); } catch { input.focus(); }
   }
   function openEdit(tx) {
     if (!tx) return;
-    show(formFromTx(tx), tx);
+    show(formFromTx(tx), tx, { keypad: null });
   }
   async function close({ discardDraft = true } = {}) {
     if (discardDraft) await clearDraft();
     root.hidden = true;
     root.replaceChildren();
-    form = null; editing = null; initial = '';
+    root.classList.remove('calc-open');
+    form = null; editing = null; initial = ''; keypadTarget = null; calc = null; keypadEl = null;
     app.lockScroll(false);
     onClose?.();
   }
@@ -533,6 +544,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     };
     editing = null;
     initial = snapshot();
+    keypadTarget = 'amount';
     render();
     focusAmount();
   }
@@ -599,6 +611,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     if (btn) { btn.disabled = b; btn.textContent = b ? '儲存中…' : '儲存'; }
     const more = root.querySelector('#entry-save-more');
     if (more) more.disabled = b;
+    for (const k of root.querySelectorAll('.calc-keypad [data-calc="OK"], .calc-keypad [data-calc="SAVE_MORE"]')) k.disabled = b;
   }
   function bindInput(el, key, { rerender = false, transform } = {}) {
     const handler = () => {
@@ -634,15 +647,20 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     return bindInput(el, key, { transform: (v) => v.replace(/[^\d.,+\-*/×÷＋－−＊／()（）\s]/g, '') });
   }
   /**
-   * Main amount field: decimal keypad input + ＋ − × ÷ ＝ chips and a live "= result" pill.
-   * Chips cancel mousedown so the input keeps focus (the iPhone keyboard stays up).
+   * Hero amount: big borderless centred input + currency tag + live "= result" line.
+   * Touch devices never raise the native keyboard (readOnly + inputmode=none): the docked
+   * .calc-keypad edits the value. Desktop keeps the input directly typeable.
    */
-  function amountField(label, cur) {
+  function amountField(label, cur, curTag = cur) {
     const input = amountInput('amount', '0', 'amount-input');
+    input.id = 'entry-amount';
+    input.setAttribute('aria-label', label);
+    const touch = touchUI();
+    if (touch) { input.readOnly = true; input.inputMode = 'none'; input.setAttribute('inputmode', 'none'); }
     const preview = h('span', { class: 'calc-preview', 'aria-live': 'polite', hidden: true });
     const updatePreview = () => {
       const text = String(form?.amount ?? '');
-      if (!isAmountExpr(text)) { preview.hidden = true; preview.textContent = ''; return; }
+      if (!isAmountExpr(text)) { preview.hidden = true; preview.textContent = ''; preview.classList.remove('error'); return; }
       const r = exprResult(text, cur);
       preview.hidden = false;
       preview.classList.toggle('error', !r.ok);
@@ -654,6 +672,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       showError('');
       scheduleDraft();
       updatePreview();
+      syncKeypad();
     };
     /** Replace an arithmetic expression by its clean result. Returns false when it is invalid. */
     const evaluateNow = ({ report = false } = {}) => {
@@ -664,33 +683,130 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       setAmount(String(r.value));
       return true;
     };
-    input.addEventListener('input', updatePreview);
-    input.addEventListener('blur', () => { if (form && !root.hidden && input.isConnected) evaluateNow(); });
-    const insertOp = (op) => {
-      const v = input.value;
-      const start = Number.isInteger(input.selectionStart) ? input.selectionStart : v.length;
-      const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : v.length;
-      const next = v.slice(0, start) + op + v.slice(end);
-      setAmount(next);
-      try { input.setSelectionRange(start + op.length, start + op.length); } catch { /* ignore */ }
-    };
-    const key = (text, aria, onTap, extra = '') => h('button', {
-      type: 'button', class: `calc-key${extra}`, tabindex: '-1', 'aria-label': aria, text,
-      on: {
-        mousedown: (e) => e.preventDefault(),
-        click: () => { onTap(); try { input.focus({ preventScroll: true }); } catch { input.focus(); } },
-      },
+    input.addEventListener('input', () => { updatePreview(); syncKeypad(); });
+    input.addEventListener('blur', () => { if (!touch && form && !root.hidden && input.isConnected) evaluateNow(); });
+    // Physical keyboards still work while the input is read-only (touch laptops / iPad keyboards).
+    input.addEventListener('keydown', (e) => {
+      if (!input.readOnly || e.metaKey || e.ctrlKey || e.altKey) return;
+      const ops = { '+': '+', '-': '-', '*': '*', x: '*', X: '*', '/': '/' };
+      if (/^[0-9.]$/.test(e.key) || ops[e.key]) { e.preventDefault(); calcInsert(ops[e.key] || e.key); }
+      else if (e.key === 'Backspace') { e.preventDefault(); calcBackspace(); }
+      else if (e.key === 'Enter' || e.key === '=') { e.preventDefault(); evaluateNow({ report: true }); }
     });
-    const bar = h('div', { class: 'calc-bar', role: 'group', 'aria-label': '金額計算' },
-      key('＋', '加', () => insertOp('+')),
-      key('−', '減', () => insertOp('-')),
-      key('×', '乘', () => insertOp('*')),
-      key('÷', '除', () => insertOp('/')),
-      key('＝', '計算結果', () => evaluateNow({ report: true }), ' calc-eq'));
+    const tag = String(curTag || 'TWD').toUpperCase();
+    const hero = h('div', { class: 'field amount-field amount-hero', 'data-calc-target': 'amount' },
+      h('span', { class: 'amount-label' }, h('span', { class: 'amount-label-text', text: label })),
+      h('div', { class: 'amount-hero-row' },
+        h('span', { class: 'amount-cur', text: tag }),
+        input,
+        h('span', { class: 'amount-cur amount-cur-ghost', 'aria-hidden': 'true', text: tag })),
+      preview);
+    calc = { input, hero, preview, label, updatePreview, setAmount, evaluateNow };
     updatePreview();
-    return h('div', { class: 'field amount-field' },
-      h('span', { class: 'field-label amount-label' }, h('span', { class: 'amount-label-text', text: label }), preview),
-      input, bar);
+    return hero;
+  }
+
+  // ------------------------------------------------------------ calculator keypad
+  const OP_KEYS = new Set(['+', '-', '*', '/']);
+  function calcInsert(text) {
+    if (!calc) return;
+    const { input } = calc;
+    const v = input.value;
+    let start = v.length; let end = v.length;
+    if (!input.readOnly && document.activeElement === input && Number.isInteger(input.selectionStart)) {
+      start = input.selectionStart; end = input.selectionEnd;
+    }
+    // Typing an operator right after another operator replaces it (12+ then × → 12*).
+    if (OP_KEYS.has(text) && start === end && start === v.length && v.length && OP_KEYS.has(v.slice(-1)) && v !== '-') {
+      start -= 1;
+    }
+    const next = v.slice(0, start) + text + v.slice(end);
+    calc.setAmount(next);
+    if (!input.readOnly && document.activeElement === input) {
+      try { input.setSelectionRange(start + text.length, start + text.length); } catch { /* ignore */ }
+    }
+  }
+  function calcBackspace() {
+    if (!calc) return;
+    const { input } = calc;
+    const v = input.value;
+    let start = v.length; let end = v.length;
+    if (!input.readOnly && document.activeElement === input && Number.isInteger(input.selectionStart)) {
+      start = input.selectionStart; end = input.selectionEnd;
+    }
+    if (start === end) { if (!start) return; start -= 1; }
+    calc.setAmount(v.slice(0, start) + v.slice(end));
+    if (!input.readOnly && document.activeElement === input) {
+      try { input.setSelectionRange(start, start); } catch { /* ignore */ }
+    }
+  }
+  /** Refresh the action key: ＝ while the amount is an expression, else 儲存 / 完成. */
+  function syncKeypad() {
+    if (!keypadEl) return;
+    const act = keypadEl.querySelector('.calc-primary');
+    if (!act) return;
+    const expr = isAmountExpr(String(form?.amount ?? ''));
+    act.dataset.calc = expr ? '=' : 'OK';
+    act.textContent = expr ? '＝' : (editing ? '完成' : '儲存');
+    act.setAttribute('aria-label', expr ? '計算結果' : (editing ? '完成並收起鍵盤' : '儲存'));
+    act.disabled = !expr && !editing && saving;
+  }
+  function applyKeypad() {
+    const open = !!keypadTarget && !!calc && !!keypadEl;
+    if (keypadEl) keypadEl.hidden = !open;
+    root.classList.toggle('calc-open', open);
+    calc?.hero.classList.toggle('is-active', open);
+    syncKeypad();
+  }
+  function setKeypad(target) {
+    const next = target && calc && calc.input.isConnected ? target : null;
+    if (next === keypadTarget) { applyKeypad(); return; }
+    if (!next && calc) calc.evaluateNow(); // tidy a finished expression when the keypad goes away
+    keypadTarget = next;
+    applyKeypad();
+  }
+  function handleCalc(act) {
+    if (!calc) return;
+    if (/^[0-9]$/.test(act) || act === '.') calcInsert(act);
+    else if (OP_KEYS.has(act)) calcInsert(act);
+    else if (act === 'BS') calcBackspace();
+    else if (act === 'C') calc.setAmount('');
+    else if (act === '=') calc.evaluateNow({ report: true });
+    else if (act === 'HIDE') setKeypad(null);
+    else if (act === 'OK') {
+      if (editing) { if (calc.evaluateNow({ report: true })) setKeypad(null); } else save();
+    } else if (act === 'SAVE_MORE') save({ again: true });
+  }
+  function buildKeypad() {
+    const key = (text, act, cls = '', aria) => h('button', {
+      type: 'button', class: `calc-key${cls ? ` ${cls}` : ''}`, 'data-calc': act, tabindex: '-1', 'aria-label': aria || text, text,
+    });
+    const op = (text, act, aria) => key(text, act, 'calc-op', aria);
+    const pad = h('div', { class: 'calc-keypad', id: 'entry-calc-keypad', role: 'group', 'aria-label': '計算機鍵盤', hidden: true },
+      h('div', { class: 'calc-topbar' },
+        h('span', { class: 'calc-title', text: `${calc?.label || '金額'}計算` }),
+        h('button', { type: 'button', class: 'calc-top-btn', 'data-calc': 'C', tabindex: '-1', text: '清空' }),
+        h('button', { type: 'button', class: 'calc-top-btn', 'data-calc': 'HIDE', tabindex: '-1', 'aria-label': '收起鍵盤', text: '收起 ⌄' })),
+      key('7', '7'), key('8', '8'), key('9', '9'), op('÷', '/', '除'),
+      key('4', '4'), key('5', '5'), key('6', '6'), op('×', '*', '乘'),
+      key('1', '1'), key('2', '2'), key('3', '3'), op('−', '-', '減'),
+      key('.', '.', '', '小數點'), key('0', '0'), key('⌫', 'BS', 'calc-bs', '刪除'), op('＋', '+', '加'),
+      editing
+        ? key('收起鍵盤', 'HIDE', 'calc-action calc-secondary')
+        : key('儲存並再記一筆', 'SAVE_MORE', 'calc-action calc-secondary calc-save-more'),
+      key('儲存', 'OK', 'calc-action calc-primary calc-eq'));
+    // Keep focus in the amount input on desktop (the input never blurs while tapping keys).
+    pad.addEventListener('mousedown', (e) => e.preventDefault());
+    pad.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-calc]');
+      if (!b || b.disabled || !pad.contains(b)) return;
+      const act = b.dataset.calc;
+      handleCalc(act);
+      if (act !== 'HIDE' && act !== 'OK' && act !== 'SAVE_MORE' && calc?.input.isConnected && !calc.input.readOnly) {
+        try { calc.input.focus({ preventScroll: true }); } catch { calc.input.focus(); }
+      }
+    });
+    return pad;
   }
   const acctOption = (a) => ({ value: a.name, label: `${a.icon || app.accountIcon(a)} ${a.name}${a.currency && String(a.currency).toUpperCase() !== 'TWD' ? `（${String(a.currency).toUpperCase()}）` : ''}` });
 
@@ -708,90 +824,113 @@ export function createEntrySheet(app, root, { onClose } = {}) {
     if (!form) return;
     const f = form;
     const scrollTop = root.querySelector('.sheet-body')?.scrollTop || 0;
+    calc = null;
     const header = h('header', { class: 'sheet-header' },
       h('button', { type: 'button', class: 'sheet-btn left', text: '取消', on: { click: cancel } }),
       h('h2', { class: 'sheet-title', text: editing ? '編輯記錄' : '記一筆' }),
       h('button', { type: 'button', class: 'sheet-btn right strong', 'data-act': 'save', text: '儲存', on: { click: () => save() } }));
 
-    const body = h('div', { class: 'sheet-body' });
-    body.appendChild(h('div', { class: 'seg accent-seg', role: 'tablist' },
+    const body = h('div', { class: 'sheet-body entry-body' });
+    body.appendChild(h('div', { class: 'seg accent-seg entry-mode-seg', role: 'tablist' },
       MODES.map((m) => h('button', {
         type: 'button', class: `seg-btn${m === f.mode ? ' active' : ''}`, role: 'tab', 'aria-selected': m === f.mode ? 'true' : 'false',
         text: m, on: { click: () => switchMode(m) },
       }))));
-    body.appendChild(h('p', { class: 'sheet-error', hidden: true }));
 
     const accts = accountChoices([editing?.account, editing?.from_account, editing?.to_account, f.account, f.from_account, f.to_account, f.cash_account].filter(Boolean));
     const acctOpts = accts.map(acctOption);
+    const ctl = (el) => { el.classList.add('ios-control'); return el; };
+    const row = (label, control, { cls = '', hidden = false } = {}) => h('label', { class: `ios-row${cls ? ` ${cls}` : ''}`, hidden },
+      h('span', { class: 'ios-label', text: label }), ctl(control));
 
+    // Date row: 日期 · 今天 / 昨天 · compact native date input
+    const today = util.todayIso();
+    const yesterday = util.shiftDateIso(today, -1);
+    const dateInput = ctl(bindInput(h('input', { class: 'input', type: 'date', value: f.tx_date, required: true, 'aria-label': '日期' }), 'tx_date', { rerender: false }));
+    const chipToday = h('button', { type: 'button', class: 'chip chip-sm', text: '今天' });
+    const chipYesterday = h('button', { type: 'button', class: 'chip chip-sm', text: '昨天' });
+    const syncDateChips = () => {
+      chipToday.classList.toggle('active', form?.tx_date === today);
+      chipYesterday.classList.toggle('active', form?.tx_date === yesterday);
+    };
+    const setDate = (iso) => { form.tx_date = iso; dateInput.value = iso; showError(''); scheduleDraft(); syncDateChips(); };
+    chipToday.addEventListener('click', () => setDate(today));
+    chipYesterday.addEventListener('click', () => setDate(yesterday));
+    dateInput.addEventListener('change', syncDateChips);
+    syncDateChips();
+    const dateRow = h('div', { class: 'ios-row date-row' },
+      h('span', { class: 'ios-label', text: '日期' }),
+      h('span', { class: 'date-chips' }, chipToday, chipYesterday),
+      dateInput);
+    const noteRow = row('備註', bindInput(h('input', {
+      class: 'input', type: 'text', placeholder: '（選填）', value: f.note || '', enterkeyhint: 'done', autocomplete: 'off', 'aria-label': '備註',
+    }), 'note'), { cls: 'note-row' });
+
+    const group = h('div', { class: 'ios-group entry-group' });
+    let hint = null;
     if (f.mode === '支出' || f.mode === '收入') {
       const cur = app.currencyOf(f.account);
-      body.appendChild(amountField(`金額${cur !== 'TWD' ? `（${cur}）` : ''}`, cur));
-      body.appendChild(field('帳戶', select('account', acctOpts, { rerender: true, placeholder: accts.length ? undefined : '請先新增帳戶' })));
+      body.appendChild(amountField('金額', cur));
+      body.appendChild(h('p', { class: 'sheet-error', hidden: true }));
       const ms = mains(f.mode);
       const ss = subs(f.mode, f.main);
       const mainSel = select('main', ms.map((m) => ({ value: m, label: `${app.categoryIcon(m, f.mode)} ${m}` })), { placeholder: '選擇主分類' });
       mainSel.addEventListener('change', () => { form.sub = ''; render(); });
-      body.appendChild(h('div', { class: 'field-row' },
-        field('主分類', mainSel),
-        field('子分類', select('sub', ss, { placeholder: ss.length ? '（不指定）' : '（無）' }))));
+      group.append(
+        dateRow,
+        row('帳戶', select('account', acctOpts, { rerender: true, placeholder: accts.length ? undefined : '請先新增帳戶' }), { cls: 'account-row' }),
+        row('主分類', mainSel, { cls: 'main-row' }),
+        row('子分類', select('sub', ss, { placeholder: ss.length ? '（不指定）' : '（無）' }), { cls: 'sub-row', hidden: !ss.length && !f.sub }),
+        noteRow);
     } else if (f.mode === '轉帳') {
       const fc = app.currencyOf(f.from_account); const tc = app.currencyOf(f.to_account);
-      body.appendChild(amountField(`轉出金額${fc !== 'TWD' ? `（${fc}）` : ''}`, isReceivableTransfer(f.from_account, f.to_account) ? undefined : fc));
-      body.appendChild(h('div', { class: 'field-row' },
-        field('轉出帳戶', select('from_account', acctOpts, { rerender: true, placeholder: '選擇' })),
-        field('轉入帳戶', select('to_account', acctOpts, { rerender: true, placeholder: '選擇' }))));
+      body.appendChild(amountField('轉出金額', isReceivableTransfer(f.from_account, f.to_account) ? undefined : fc, fc));
+      body.appendChild(h('p', { class: 'sheet-error', hidden: true }));
+      group.append(
+        dateRow,
+        row('轉出帳戶', select('from_account', acctOpts, { rerender: true, placeholder: '選擇' })),
+        row('轉入帳戶', select('to_account', acctOpts, { rerender: true, placeholder: '選擇' })));
       if (f.from_account && f.to_account && isReceivableTransfer(f.from_account, f.to_account)) {
-        body.appendChild(field('轉入金額', amountInput('in_amount', '0'), '待收款收款：幣別依原代墊交易，由帳務引擎換算；同幣別時自動 1:1。'));
+        group.append(row('轉入金額', amountInput('in_amount', '0')));
+        hint = '待收款收款：幣別依原代墊交易，由帳務引擎換算；同幣別時自動 1:1。';
       } else if (f.from_account && f.to_account && fc !== tc) {
-        body.appendChild(field(`轉入金額（${tc}）`, amountInput('in_amount', '0'), '跨幣別轉帳：請輸入實際入帳金額，各依帳戶匯率入帳。'));
+        group.append(row(`轉入金額（${tc}）`, amountInput('in_amount', '0')));
+        hint = '跨幣別轉帳：請輸入實際入帳金額，各依帳戶匯率入帳。';
       } else if (f.from_account && f.to_account) {
-        body.appendChild(h('div', { class: 'hint', text: '同幣別轉帳 1:1 入帳。' }));
+        hint = '同幣別轉帳 1:1 入帳。';
       }
+      group.append(noteRow);
     } else {
       const ccur = app.currencyOf(f.cash_account);
-      body.appendChild(h('div', { class: 'seg compact' }, ['買入', '賣出'].map((d) => h('button', {
+      body.appendChild(h('div', { class: 'seg compact inv-dir-seg' }, ['買入', '賣出'].map((d) => h('button', {
         type: 'button', class: `seg-btn${f.inv_dir === d ? ' active' : ''}`, text: d,
         on: { click: () => { form.inv_dir = d; scheduleDraft(); render(); } },
       }))));
-      body.appendChild(amountField(`${f.inv_dir === '買入' ? '投入金額' : '賣出所得'}${ccur !== 'TWD' ? `（${ccur}）` : ''}`, ccur));
+      body.appendChild(amountField(f.inv_dir === '買入' ? '投入金額' : '賣出所得', ccur));
+      body.appendChild(h('p', { class: 'sheet-error', hidden: true }));
       const listId = 'ticker-list';
       const tickerInput = bindInput(h('input', {
         class: 'input', type: 'text', list: listId, autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false',
-        placeholder: '例如 0050、VT', value: f.ticker || '',
+        placeholder: '例如 0050、VT', value: f.ticker || '', 'aria-label': '股票代號',
       }), 'ticker');
-      body.appendChild(h('div', { class: 'field-row' },
-        field('股票代號', h('div', null, tickerInput, h('datalist', { id: listId }, tickers().map((t) => h('option', { value: t }))))),
-        field('股數', amountInput('shares', '0'))));
-      body.appendChild(field('現金帳戶', select('cash_account', acctOpts, { rerender: true, placeholder: '選擇' })));
-      body.appendChild(h('div', { class: 'hint', text: '買入成本含手續費；賣出已實現損益依 FIFO 計算（不含手續費）。' }));
+      const tickerRow = row('股票代號', tickerInput);
+      tickerRow.appendChild(h('datalist', { id: listId }, tickers().map((t) => h('option', { value: t }))));
+      group.append(
+        dateRow,
+        tickerRow,
+        row('股數', amountInput('shares', '0')),
+        row('現金帳戶', select('cash_account', acctOpts, { rerender: true, placeholder: '選擇' })),
+        noteRow);
+      hint = '買入成本含手續費；賣出已實現損益依 FIFO 計算（不含手續費）。';
     }
+    body.appendChild(group);
+    if (hint) body.appendChild(h('div', { class: 'hint entry-hint', text: hint }));
 
-    // Date + quick chips
-    const dateInput = bindInput(h('input', { class: 'input', type: 'date', value: f.tx_date, required: true }), 'tx_date', { rerender: false });
-    const setDate = (iso) => { form.tx_date = iso; dateInput.value = iso; scheduleDraft(); };
-    body.appendChild(field('日期', dateInput));
-    body.appendChild(h('div', { class: 'chips', style: { 'margin-top': '-4px', 'margin-bottom': '14px' } },
-      h('button', { type: 'button', class: 'chip', text: '今天', on: { click: () => setDate(util.todayIso()) } }),
-      h('button', { type: 'button', class: 'chip', text: '昨天', on: { click: () => setDate(util.shiftDateIso(util.todayIso(), -1)) } }),
-      h('button', { type: 'button', class: 'chip', text: '-1天', on: { click: () => setDate(util.shiftDateIso(form.tx_date || util.todayIso(), -1)) } }),
-      h('button', { type: 'button', class: 'chip', text: '+1天', on: { click: () => setDate(util.shiftDateIso(form.tx_date || util.todayIso(), 1)) } })));
-
-    body.appendChild(field('備註', bindInput(h('input', {
-      class: 'input', type: 'text', placeholder: '（選填）', value: f.note || '', enterkeyhint: 'done', autocomplete: 'off',
-    }), 'note')));
-
-    if (!editing) {
-      body.appendChild(h('button', {
-        type: 'button', class: 'btn btn-block entry-save-more', id: 'entry-save-more', text: '儲存並再記一筆',
-        on: { click: () => save({ again: true }) },
-      }));
-    }
-
-    // Advanced
+    // 更多選項 (collapsed unless something non-default is set)
     const adv = h('details', { class: 'advanced' });
-    const hasAdvanced = !!(f.fee || f.report_month || f.split || f.report_excluded);
-    if (hasAdvanced) adv.open = true;
+    const hasAdvanced = !!(f.fee || f.report_month || f.split || f.report_excluded || (f.project && f.project !== DEFAULT_PROJECT));
+    adv.open = advOpen || hasAdvanced;
+    adv.addEventListener('toggle', () => { advOpen = adv.open; });
     const advBody = h('div', { class: 'adv-body' });
     const feeCur = f.mode === '轉帳' ? app.currencyOf(f.from_account) : f.mode === '投資' ? app.currencyOf(f.cash_account) : app.currencyOf(f.account);
     advBody.appendChild(field(`手續費${feeCur !== 'TWD' ? `（${feeCur}）` : ''}`, amountInput('fee', '0'),
@@ -832,14 +971,28 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       const exSwitch = bindInput(h('input', { type: 'checkbox', checked: f.report_excluded }), 'report_excluded', { rerender: true });
       advBody.appendChild(h('label', { class: 'check-row' }, h('span', { text: '整筆不列入報表' }), h('span', { class: 'switch' }, exSwitch, h('span'))));
     }
-    adv.append(h('summary', null, h('span', { text: `進階${hasAdvanced ? '（已設定）' : ''}：手續費${f.mode === '支出' ? '、歸屬月份、代墊' : ''}` })), advBody);
+    advBody.appendChild(field('專案', bindInput(h('input', {
+      class: 'input', type: 'text', placeholder: DEFAULT_PROJECT, autocomplete: 'off', enterkeyhint: 'done',
+      value: f.project && f.project !== DEFAULT_PROJECT ? f.project : '',
+    }), 'project', { transform: (v) => (String(v).trim() ? v : DEFAULT_PROJECT) })));
+    adv.append(h('summary', null,
+      h('span', { text: '更多選項' }),
+      h('span', { class: 'adv-summary-meta', text: hasAdvanced ? '已設定' : `手續費${f.mode === '支出' ? '、歸屬月份、代墊' : ''}` })), advBody);
     body.appendChild(adv);
+
+    if (!editing) {
+      // Always reachable, even after the keypad is dismissed (the keypad copy has no id).
+      body.appendChild(h('button', {
+        type: 'button', class: 'btn btn-block entry-save-more', id: 'entry-save-more', text: '儲存並再記一筆',
+        on: { click: () => save({ again: true }) },
+      }));
+    }
 
     if (editing) {
       if (editing.receivable_key || Number(editing.receivable_amount) > 0) {
         body.appendChild(h('div', { class: 'hint', text: '此筆含待收款資料：已有沖回時，日期／帳戶／金額受保護且無法刪除。' }));
       }
-      body.appendChild(h('div', { class: 'btn-row', style: { 'margin-top': '8px' } },
+      body.appendChild(h('div', { class: 'btn-row entry-edit-actions' },
         h('button', { type: 'button', class: 'btn', text: '複製為新記錄', on: { click: async () => {
           if (isDirty() && !(await app.confirm({ title: '放棄目前變更？', message: '複製前不會儲存目前的修改。', okText: '複製', danger: true }))) return;
           const src = editing; await close(); openNew(src);
@@ -847,13 +1000,29 @@ export function createEntrySheet(app, root, { onClose } = {}) {
         h('button', { type: 'button', class: 'btn btn-danger', text: '刪除', on: { click: removeEditing } })));
     }
 
-    root.replaceChildren(header, body);
+    keypadEl = buildKeypad();
+    root.replaceChildren(header, body, keypadEl);
+    applyKeypad();
     body.scrollTop = scrollTop;
   }
 
-  // iOS: keep the focused field visible above the keyboard.
+  // Keypad lifecycle: the amount hero opens it; any other field / control closes it at once.
+  const OTHER_CONTROL = 'input, select, textarea, button, summary, label, a, [role="button"], [role="tab"]';
+  root.addEventListener('pointerdown', (e) => {
+    if (!form) return;
+    const t = e.target instanceof Element ? e.target : null;
+    if (!t || t.closest('.calc-keypad')) return;
+    if (t.closest('.amount-hero')) { setKeypad('amount'); return; }
+    if (keypadTarget && t.closest(OTHER_CONTROL)) setKeypad(null);
+  });
   root.addEventListener('focusin', (e) => {
-    if (e.target.matches('input, select, textarea')) setTimeout(() => e.target.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
+    if (!form) return;
+    const t = e.target;
+    if (!(t instanceof Element) || t.closest('.calc-keypad')) return;
+    if (t.classList.contains('amount-input')) { setKeypad('amount'); return; }
+    if (keypadTarget && t.matches('input, select, textarea, button, summary')) setKeypad(null);
+    // iOS: keep the focused field visible above the keyboard.
+    if (t.matches('input, select, textarea')) setTimeout(() => { if (t.isConnected) t.scrollIntoView({ block: 'center', behavior: 'smooth' }); }, 300);
   });
 
   return { openNew, openEdit, isDirty, offerDraftRestore, close, cancel };

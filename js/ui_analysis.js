@@ -91,13 +91,41 @@ function seg(app, key, values, { onChange, labels, cls = 'compact' } = {}) {
     on: { click: () => { if (ui[key] === v) return; ui[key] = v; onChange?.(v); app.rerender(); } },
   })));
 }
-function select(app, label, value, options, onChange) {
+function select(app, label, value, options, onChange, cls = 'select') {
   const { h } = app;
-  const el = h('select', { class: 'select', 'aria-label': label },
+  const el = h('select', { class: cls, 'aria-label': label },
     options.map((o) => h('option', { value: o.value, text: o.label, selected: o.value === value })));
   el.value = value;
   el.addEventListener('change', () => { onChange(el.value); app.rerender(); });
   return el;
+}
+
+/** Compact chips bound to a ui key (not .seg-btn, so they never collide with segmented controls). */
+function chips(app, key, values, { onChange, labels } = {}) {
+  const { h } = app;
+  return values.map((v, i) => h('button', {
+    type: 'button', class: `chip chip-sm${ui[key] === v ? ' active' : ''}`, 'aria-pressed': ui[key] === v ? 'true' : 'false',
+    'data-chip': key, text: labels ? labels[i] : v,
+    on: { click: () => { if (ui[key] === v) return; ui[key] = v; onChange?.(v); app.rerender(); } },
+  }));
+}
+/** ‹ [period select] › · compact mode pill — one row. `list` is sorted newest first. */
+function periodBar(app, { list, value, labelOf, onPick, modeSeg }) {
+  const { h } = app;
+  const idx = list.indexOf(value);
+  const step = (d) => { const next = list[idx + d]; if (next !== undefined) { onPick(next); app.rerender(); } };
+  const sel = select(app, '期間', value, list.map((v) => ({ value: v, label: labelOf(v) })), onPick, 'select period-select');
+  sel.dataset.role = 'period';
+  return h('div', { class: 'analysis-period-bar' },
+    h('button', { type: 'button', class: 'icon-btn period-step', 'aria-label': '上一期', text: '‹', disabled: idx < 0 || idx >= list.length - 1, on: { click: () => step(1) } }),
+    sel,
+    h('button', { type: 'button', class: 'icon-btn period-step', 'aria-label': '下一期', text: '›', disabled: idx <= 0, on: { click: () => step(-1) } }),
+    modeSeg);
+}
+function currencySelect(app) {
+  return select(app, '報表幣別', ui.currency,
+    reportCurrencyOptions(app).map((o) => ({ value: o.value, label: o.value ? o.value : '台幣換算' })),
+    (v) => { ui.currency = v; }, 'select cur-select');
 }
 
 // ------------------------------------------------------------ 分類報表
@@ -107,13 +135,17 @@ function renderCategory(app, root) {
   const yList = withNow(years(app, ui.basis), nowMonth().slice(0, 4));
   if (ui.periodMode === '月' && !/^\d{4}-\d{2}$/.test(ui.value)) ui.value = mList.includes(nowMonth()) ? nowMonth() : mList[0];
   if (ui.periodMode === '年' && !/^\d{4}$/.test(ui.value)) ui.value = yList[0];
-  root.appendChild(h('div', { class: 'toolbar' },
-    seg(app, 'txType', ['支出', '收入'], { onChange: () => { ui.drill = ''; } }),
-    seg(app, 'periodMode', ['月', '年'], { onChange: () => { ui.value = ''; ui.drill = ''; } })));
-  const opts = (ui.periodMode === '月' ? mList : yList).map((v) => ({ value: v, label: ui.periodMode === '月' ? v : `${v} 年` }));
-  root.appendChild(h('div', { class: 'filter-bar' },
-    select(app, '期間', ui.value, opts, (v) => { ui.value = v; ui.drill = ''; }),
-    select(app, '報表幣別', ui.currency, reportCurrencyOptions(app), (v) => { ui.currency = v; })));
+  root.appendChild(periodBar(app, {
+    list: ui.periodMode === '月' ? mList : yList, value: ui.value,
+    labelOf: (v) => (ui.periodMode === '月' ? v : `${v} 年`),
+    onPick: (v) => { ui.value = v; ui.drill = ''; },
+    modeSeg: seg(app, 'periodMode', ['月', '年'], { onChange: () => { ui.value = ''; ui.drill = ''; }, cls: 'compact pill-seg' }),
+  }));
+  root.appendChild(h('div', { class: 'chip-bar analysis-chips' },
+    ...chips(app, 'txType', ['支出', '收入'], { onChange: () => { ui.drill = ''; } }),
+    h('span', { class: 'chip-sep', 'aria-hidden': 'true' }),
+    ...chips(app, 'basis', ['歸屬月份', '實際收付'], { onChange: () => { ui.drill = ''; } }),
+    currencySelect(app)));
 
   const dispCur = ui.currency || 'TWD';
   const { items, total, error } = breakdown(app);
@@ -184,13 +216,17 @@ function renderTrend(app, root) {
   const yList = withNow(years(app, basis), nowMonth().slice(0, 4));
   if (ui.gran === '日' && !/^\d{4}-\d{2}$/.test(ui.trendValue)) ui.trendValue = mList.includes(nowMonth()) ? nowMonth() : mList[0];
   if (ui.gran === '月' && !/^\d{4}$/.test(ui.trendValue)) ui.trendValue = yList[0];
-  root.appendChild(h('div', { class: 'toolbar' },
-    seg(app, 'metric', ['支出', '收入', '結餘']),
-    seg(app, 'gran', ['日', '月'], { onChange: () => { ui.trendValue = ''; } })));
-  const opts = (ui.gran === '日' ? mList : yList).map((v) => ({ value: v, label: ui.gran === '日' ? v : `${v} 年` }));
-  root.appendChild(h('div', { class: 'filter-bar' },
-    select(app, '期間', ui.trendValue, opts, (v) => { ui.trendValue = v; }),
-    select(app, '報表幣別', ui.currency, reportCurrencyOptions(app), (v) => { ui.currency = v; })));
+  root.appendChild(periodBar(app, {
+    list: ui.gran === '日' ? mList : yList, value: ui.trendValue,
+    labelOf: (v) => (ui.gran === '日' ? v : `${v} 年`),
+    onPick: (v) => { ui.trendValue = v; },
+    modeSeg: seg(app, 'gran', ['日', '月'], { onChange: () => { ui.trendValue = ''; }, cls: 'compact pill-seg' }),
+  }));
+  root.appendChild(h('div', { class: 'chip-bar analysis-chips' },
+    seg(app, 'metric', ['支出', '收入', '結餘'], { cls: 'compact metric-seg' }),
+    ui.gran === '月' ? h('span', { class: 'chip-sep', 'aria-hidden': 'true' }) : null,
+    ...(ui.gran === '月' ? chips(app, 'basis', ['歸屬月份', '實際收付']) : []),
+    currencySelect(app)));
 
   const dispCur = ui.currency || 'TWD';
   const series = trendSeries(app);
@@ -230,10 +266,7 @@ function renderTrend(app, root) {
 
 export function render(app, root) {
   const { h } = app;
-  root.appendChild(seg(app, 'view', ['分類報表', '收支趨勢'], { cls: '' }));
-  root.appendChild(h('div', { class: 'analysis-basis' },
-    seg(app, 'basis', ['歸屬月份', '實際收付'], { onChange: () => { ui.drill = ''; } }),
-    h('div', { class: 'hint', text: '日趨勢依實際收付；月／年可依歸屬月份' })));
+  root.appendChild(seg(app, 'view', ['分類報表', '收支趨勢'], { cls: 'analysis-view-seg' }));
 
   if (ui.view === '分類報表') renderCategory(app, root);
   else renderTrend(app, root);

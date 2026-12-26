@@ -297,24 +297,44 @@ function creditCardModal(app, preset) {
 }
 
 // ------------------------------------------------------------ render
+function inlineStats(app, stats) {
+  const { h } = app;
+  return h('div', { class: 'inline-stats' }, stats.map(([label, value, tone = '', sign = false]) =>
+    h('div', { class: 'inline-stat' },
+      h('div', { class: 'stat-label', text: label }),
+      h('div', { class: `stat-value ${tone}`, text: app.money(value, 'TWD', { sign }) }))));
+}
+
 function renderOverview(app, root) {
   const { h } = app;
   const nw = netWorth(app);
+  const accounts = visible(app);
   root.appendChild(h('section', { class: 'hero' },
-    h('div', { class: 'hero-label', text: '淨資產' }),
+    h('div', { class: 'card-head' },
+      h('div', { class: 'hero-label', text: '淨資產' }),
+      h('button', {
+        type: 'button', class: 'chip', id: 'accounts-manage', text: '管理 ⋯', style: { 'min-height': '44px' },
+        on: { click: () => app.actionSheet({
+          title: '管理帳戶',
+          items: [
+            { label: '新增帳戶', onSelect: () => addAccountModal(app) },
+            { label: '帳戶排序／隱藏', onSelect: () => reorderModal(app) },
+            ...(!accounts.some((a) => a.account_type === '信用卡') && app.accounts().some((a) => a.account_type === '信用卡')
+              ? [{ label: '信用卡還款日設定', onSelect: () => creditCardModal(app) }] : []),
+          ],
+        }) },
+      })),
     h('div', { class: `hero-value ${nw.net < 0 ? 'expense' : ''}`, text: app.money(nw.net, 'TWD') }),
-    h('div', { class: 'stat-grid' },
-      h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '資產' }), h('div', { class: 'stat-value income', text: app.money(nw.assets, 'TWD') })),
-      h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '負債' }), h('div', { class: 'stat-value expense', text: app.money(nw.liabilities, 'TWD') })))));
+    inlineStats(app, [['資產', nw.assets, 'income'], ['負債', nw.liabilities, 'expense'], ['投資', nw.invest]])));
 
   // Collapsible chart card
   let mode = String(app.getPref('accounts_section_mode', '配置') || '配置');
   if (!SECTION_MODES.includes(mode)) mode = '配置';
-  const chart = h('section', { class: 'card' });
+  const chart = h('section', { class: 'card', id: 'asset-chart' });
   const head = h('div', { class: 'card-head', style: { 'margin-bottom': mode === '收合' ? '0' : '10px' } },
     h('h3', { class: 'card-title', text: mode === '趨勢' ? '淨資產趨勢' : '資產配置' }),
-    h('div', { class: 'seg compact', style: { margin: '0', width: '168px' } }, SECTION_MODES.map((m) => h('button', {
-      type: 'button', class: `seg-btn${m === mode ? ' active' : ''}`, text: m,
+    h('div', { class: 'seg compact section-seg' }, SECTION_MODES.map((m) => h('button', {
+      type: 'button', class: `seg-btn${m === mode ? ' active' : ''}`, text: m, 'data-mode': m,
       on: { click: async () => { await app.setPref('accounts_section_mode', m); app.rerender(); } },
     }))));
   chart.appendChild(head);
@@ -331,26 +351,15 @@ function renderOverview(app, root) {
           h('span', { class: 'num', text: `${((it.value / total) * 100).toFixed(1)}%` }))))));
     }
   } else if (mode === '趨勢') {
-    chart.appendChild(h('div', { class: 'trend-summary' },
-      h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '淨資產' }), h('div', { class: 'stat-value', text: app.money(nw.net, 'TWD') })),
-      h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '投資市值' }), h('div', { class: 'stat-value', text: app.money(nw.invest, 'TWD') })),
-      h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '卡片溢繳' }), h('div', { class: 'stat-value', text: app.money(nw.credit, 'TWD') }))));
+    if (nw.credit) chart.appendChild(h('div', { class: 'muted small', text: `卡片溢繳 ${app.money(nw.credit, 'TWD')}` }));
     chart.appendChild(growthCard(app, { id: 'asset-trend', title: '淨資產趨勢', fn: invest.assetGrowth, granKey: 'assetGran', color: 'var(--accent)' }));
   }
   root.appendChild(chart);
 
-  root.appendChild(h('div', { class: 'acct-tools' },
-    h('button', { type: 'button', class: 'btn', text: '＋ 新增帳戶', on: { click: () => addAccountModal(app) } }),
-    h('button', { type: 'button', class: 'btn', text: '排序／隱藏', on: { click: () => reorderModal(app) } }),
-    h('button', { type: 'button', class: 'btn', text: '還款日', on: { click: () => creditCardModal(app) } })));
-
-  const accounts = visible(app);
   if (!accounts.length) {
     root.appendChild(h('div', { class: 'card empty' },
       h('div', { text: '尚未建立任何帳戶' }),
-      h('div', { class: 'btn-row', style: { 'justify-content': 'center', 'margin-top': '12px' } },
-        h('button', { type: 'button', class: 'btn btn-primary', text: '新增帳戶', on: { click: () => addAccountModal(app) } }),
-        h('button', { type: 'button', class: 'btn', text: '匯入搬家檔', on: { click: () => app.openSettings('import') } }))));
+      h('button', { type: 'button', class: 'btn', text: '匯入搬家檔', on: { click: () => app.openSettings('import') } })));
     return;
   }
   const order = typeOrder(app);
@@ -369,8 +378,14 @@ function renderOverview(app, root) {
     const subtotal = list.reduce((s, a) => s + app.balanceOf(a.name) * (num(a.rate) || 1), 0);
     const color = colorFor(app, t, gi);
     root.appendChild(h('div', { class: 'acct-group' },
-      h('div', { class: 'acct-group-head' }, h('span', { text: `${app.accountIcon({ account_type: t })} ${t}` }), h('span', { class: 'num', text: app.money(subtotal, 'TWD') })),
-      h('div', { class: 'acct-list' }, list.map((a) => accountCard(app, a, color)))));
+      h('div', { class: 'acct-group-head' },
+        h('span', { text: `${app.accountIcon({ account_type: t })} ${t}` }),
+        t === '信用卡' ? h('button', {
+          type: 'button', class: 'chip', id: 'accounts-credit-settings', text: '還款日', style: { 'min-height': '44px' },
+          on: { click: () => creditCardModal(app) },
+        }) : null,
+        h('span', { class: 'num', text: app.money(subtotal, 'TWD') })),
+      h('div', { class: 'ios-group acct-list' }, list.map((a) => accountCard(app, a, color)))));
   });
 
   const recv = app.balanceOf(RECEIVABLE);
@@ -378,7 +393,7 @@ function renderOverview(app, root) {
     root.appendChild(h('div', { class: 'acct-group' },
       h('div', { class: 'acct-group-head' }, h('span', { text: '🧾 待收款' }),
         h('button', { type: 'button', class: 'card-link', text: '到首頁收款 ›', on: { click: () => app.navigate('home', { resetScroll: true }) } })),
-      h('div', { class: 'acct-list' }, accountCard(app, { name: RECEIVABLE, account_type: '待收款', currency: 'TWD', rate: 1, icon: '🧾' }, '#F59E0B'))));
+      h('div', { class: 'ios-group acct-list' }, accountCard(app, { name: RECEIVABLE, account_type: '待收款', currency: 'TWD', rate: 1, icon: '🧾' }, '#F59E0B'))));
   }
 }
 
@@ -409,7 +424,7 @@ function accountCard(app, a, color) {
     subs.push(due ? `次月 ${due} 日還款${a.credit_payment_account ? ` · ${a.credit_payment_account}` : ''}` : '未設定還款日');
   }
   return h('button', {
-    type: 'button', class: 'acct-card', style: { '--icon-color': color },
+    type: 'button', class: 'acct-card ios-row', style: { '--icon-color': color },
     on: { click: () => app.navigate('history', { account: a.name, resetScroll: true }) },
   },
   h('span', { class: 'acct-icon', text: app.accountIcon(a) }),
@@ -546,7 +561,7 @@ async function syncGithubQuotes(app, holdings, { triggerRefresh = false } = {}) 
   }
 }
 
-function priceModal(app, holdings) {
+function openPriceModal(app, holdings) {
   const { h } = app;
   if (!holdings.length) { app.toast('目前沒有持股'); return; }
   const today = app.util.todayIso();
@@ -592,7 +607,7 @@ function priceModal(app, holdings) {
   });
 }
 
-function securityOrderModal(app, holdings) {
+function openOrderModal(app, holdings) {
   const { h } = app;
   const held = new Set(holdings.map((x) => x.ticker.toUpperCase()));
   // setSecurityOrder needs every known ticker: saved securities + any SEC: ref in investment transactions.
@@ -644,19 +659,29 @@ function renderInvestments(app, root) {
   const d = investmentData(app);
   const holdings = sortHoldings(app, d.holdings);
   root.appendChild(h('section', { class: 'hero' },
-    h('div', { class: 'hero-label', text: '投資市值' }),
+    h('div', { class: 'card-head' },
+      h('div', { class: 'hero-label', text: '投資市值' }),
+      h('div', { class: `hero-sub ${d.ret >= 0 ? 'income' : 'expense'}`, text: app.maskText(`總報酬率 ${d.ret >= 0 ? '+' : ''}${d.ret.toFixed(2)}%`) })),
     h('div', { class: 'hero-value', id: 'invest-mv', text: app.money(d.mv, 'TWD') }),
-    h('div', { class: `hero-sub ${d.ret >= 0 ? 'income' : 'expense'}`, text: app.maskText(`總報酬率 ${d.ret >= 0 ? '+' : ''}${d.ret.toFixed(2)}%`) }),
-    h('div', { class: 'stat-grid' },
-      h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '投入成本' }), h('div', { class: 'stat-value', text: app.money(d.cost, 'TWD') })),
-      h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: '未實現損益' }), h('div', { class: `stat-value ${d.pnl >= 0 ? 'income' : 'expense'}`, text: app.money(d.pnl, 'TWD', { sign: true }) })))));
+    inlineStats(app, [
+      ['未實現', d.pnl, d.pnl >= 0 ? 'income' : 'expense', true],
+      ['已實現', d.realized, d.realized >= 0 ? 'income' : 'expense', true],
+      ['成本', d.cost],
+    ])));
 
-  // Action bar (2x2: GitHub auto quotes, Frankfurter FX, manual price, reorder)
-  root.appendChild(h('div', { class: 'invest-actions' },
-    h('button', { type: 'button', class: 'btn btn-primary', id: 'invest-quotes', text: ui.quoteBusy ? '同步中…' : '自動抓股價', disabled: ui.quoteBusy, on: { click: () => syncGithubQuotes(app, holdings) } }),
-    h('button', { type: 'button', class: 'btn', id: 'invest-fx', text: ui.fxBusy ? '更新中…' : '更新匯率', disabled: ui.fxBusy, on: { click: () => updateFx(app, holdings) } }),
-    h('button', { type: 'button', class: 'btn', id: 'invest-price', text: '手動股價', on: { click: () => priceModal(app, holdings) } }),
-    h('button', { type: 'button', class: 'btn', id: 'invest-order', text: '持股排序', on: { click: () => securityOrderModal(app, holdings) } })));
+  root.appendChild(h('div', { class: 'chip-bar' },
+    h('button', { type: 'button', class: 'chip active', id: 'invest-auto-quotes', text: ui.quoteBusy ? '同步中…' : '自動抓股價', disabled: ui.quoteBusy, on: { click: () => syncGithubQuotes(app, holdings) } }),
+    h('button', { type: 'button', class: 'chip', id: 'invest-fx', text: ui.fxBusy ? '更新中…' : '更新匯率', disabled: ui.fxBusy, on: { click: () => updateFx(app, holdings) } }),
+    h('button', {
+      type: 'button', class: 'chip', id: 'invest-more', text: '更多 ⋯',
+      on: { click: () => app.actionSheet({
+        title: '持股管理',
+        items: [
+          { label: '手動更新股價', onSelect: () => openPriceModal(app, holdings) },
+          { label: '持股排序', onSelect: () => openOrderModal(app, holdings) },
+        ],
+      }) },
+    })));
 
   // Collapsible chart: 配置 / 趨勢 / 收合
   let mode = String(app.getPref('investment_section_mode', '配置') || '配置');
@@ -690,16 +715,16 @@ function renderInvestments(app, root) {
   }
   root.appendChild(chart);
 
-  const card = h('section', { class: 'card' },
-    h('div', { class: 'card-head' }, h('h3', { class: 'card-title', text: `持股（${holdings.length}）` })));
+  const card = h('section', { class: 'acct-group' },
+    h('h3', { class: 'acct-group-head', text: `持股（${holdings.length}）` }));
   if (!holdings.length) {
     card.appendChild(h('div', { class: 'empty', text: '目前沒有持股。可在「＋」選擇「投資」記錄買入。' }));
   } else {
-    const list = h('div', { class: 'acct-list holding-list' });
+    const list = h('div', { class: 'ios-group acct-list holding-list' });
     holdings.forEach((x, i) => {
       const pct = x.cost ? (x.pnl / x.cost) * 100 : 0;
       list.appendChild(h('button', {
-        type: 'button', class: 'acct-card holding-card', 'data-ticker': x.ticker, style: { '--icon-color': colorFor(app, x.ticker, i) },
+        type: 'button', class: 'ios-row acct-card holding-card', 'data-ticker': x.ticker, style: { '--icon-color': colorFor(app, x.ticker, i) },
         on: { click: () => app.navigate('history', { account: `SEC:${x.ticker}`, resetScroll: true }) },
       },
       h('span', { class: 'acct-main' },
@@ -712,12 +737,6 @@ function renderInvestments(app, root) {
     card.appendChild(list);
   }
   root.appendChild(card);
-  if (d.realized) {
-    root.appendChild(h('div', { class: 'card' }, h('div', { class: 'card-head', style: { margin: '0' } },
-      h('span', { class: 'card-title', text: '已實現損益（FIFO）' }),
-      h('span', { class: `money ${d.realized >= 0 ? 'income' : 'expense'}`, style: { 'font-weight': '700' }, text: app.money(d.realized, 'TWD', { sign: true }) }))));
-  }
-  root.appendChild(h('p', { class: 'muted small', style: { margin: '4px 2px 0' }, text: '匯率由 Frankfurter 線上取得；綁定 GitHub 私人倉庫後點「自動抓股價」可拉取排程報價（亦可手動修改）。' }));
 }
 
 export function render(app, root, params) {

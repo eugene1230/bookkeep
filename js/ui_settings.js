@@ -395,7 +395,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
     const expiry = ghConfig?.tokenExpiry || '';
     const daysLeft = expiry ? Math.ceil((Date.parse(`${expiry}T23:59:59`) - Date.now()) / 86400000) : null;
     const children = [
-      h('div', { class: 'gh-status-row' },
+      h('div', { class: 'gh-status-row ios-row' },
         h('span', { class: `status-pill state-${state}`, 'data-state': state, text: STATE_LABEL[state] || state }),
         h('span', { class: 'muted small', text: lastAt ? `上次備份 ${fmtTime(lastAt)}` : '尚未備份到 GitHub' })),
     ];
@@ -408,7 +408,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
     if (state === 'conflict') {
       children.push(h('div', { class: 'conflict-box', role: 'alert' },
         h('strong', { text: '遠端備份與本機不一致' }),
-        h('p', { text: 'GitHub 上的備份檔已被其他裝置或版本更新（SHA 不符）。為避免覆蓋資料，自動備份已暫停，請選擇處理方式：' }),
+        h('p', { text: '遠端備份已變更，自動備份已暫停。請選擇要保留的版本。' }),
         h('button', { type: 'button', class: 'btn btn-block', disabled: !!ghBusy, text: '下載遠端還原（先存本機快照）', on: { click: () => restoreRemote() } }),
         h('button', { type: 'button', class: 'btn btn-danger btn-block', style: { 'margin-top': '8px' }, disabled: !!ghBusy, text: '以本機強制覆蓋遠端', on: { click: forceLocal } })));
     }
@@ -422,7 +422,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
         ghField('Token 到期日（選填，到期前 14 天提醒）', 'tokenExpiry', { type: 'date' }),
         ghField('備份加密密碼', 'passphrase', { type: 'password', autocomplete: 'new-password', placeholder: configured ? '留空沿用已儲存的金鑰' : '至少 8 個字元' }),
         ghField('確認加密密碼', 'confirm', { type: 'password', autocomplete: 'new-password' }),
-        h('div', { class: 'gh-notice', text: '備份密碼用於本機 AES-256 端對端加密，忘記密碼將無法解密遠端備份；裝置解鎖後本機即可自動背景加密，無獨立 Face ID 鎖定。' }),
+        h('div', { class: 'gh-notice', text: '還原遠端備份需要此密碼。裝置解鎖後可自動備份，無獨立 Face ID 鎖定。' }),
         h('div', { class: 'btn-row' },
           configured ? h('button', { type: 'button', class: 'btn', text: '取消', on: { click: () => { ghEditing = false; ghMessage = null; loadGhConfig().then(() => render()); } } }) : null,
           h('button', { type: 'button', class: 'btn btn-primary', disabled: !!ghBusy, text: ghBusy === '測試連線中…' ? ghBusy : '測試並儲存設定', on: { click: testAndSave } }))));
@@ -438,7 +438,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
         } } })));
     }
     if (ghMessage) children.push(h('p', { class: ghMessage.ok ? 'income gh-message' : 'sheet-error gh-message', style: { margin: '10px 2px 0', 'white-space': 'pre-line' }, text: ghMessage.text }));
-    return group('github', 'GitHub 私人倉庫自動加密備份', '以 Gzip + PBKDF2-SHA256 + AES-256-GCM 在本機加密後，上傳到你自己的 GitHub 私人倉庫；GitHub 只看得到密文。', ...children);
+    return group('github', 'GitHub 私人倉庫自動加密備份', '備份在本機加密後才上傳。', ...children);
   }
 
   // ------------------------------------------------------------ category manager
@@ -480,7 +480,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
     for (const main of mains) {
       let subs = [];
       try { subs = ledger.subcategoriesFor(app.state, catType, main) || []; } catch { subs = []; }
-      list.appendChild(h('div', { class: 'cat-item', 'data-main': main },
+      list.appendChild(h('div', { class: 'cat-item ios-row', 'data-main': main },
         h('div', { class: 'cat-head' },
           h('span', { class: 'cat-icon', text: app.categoryIcon(main, catType) }),
           h('span', { class: 'cat-name', text: main }),
@@ -490,7 +490,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
           h('span', { text: s }),
           h('button', { type: 'button', class: 'cat-chip-del', 'aria-label': `刪除子分類 ${s}`, text: '✕', on: { click: () => deleteCat(main, s) } })))) : null));
     }
-    return group('categories', '分類管理', '刪除只影響之後的新增選單，不改動既有歷史交易。',
+    return group('categories', '分類管理', null,
       h('div', { class: 'seg compact' }, ['支出', '收入'].map((t) => h('button', {
         type: 'button', class: `seg-btn${t === catType ? ' active' : ''}`, text: t,
         on: { click: () => { catType = t; render(); } },
@@ -500,9 +500,10 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
   }
 
   // ------------------------------------------------------------ render
-  function kv(k, v) { return h('div', { class: 'kv' }, h('span', { text: k }), h('span', { class: 'v', text: v })); }
+  function kv(k, v) { return h('div', { class: 'kv ios-row' }, h('span', { text: k }), h('span', { class: 'v', text: v })); }
   function group(id, title, desc, ...children) {
-    return h('section', { class: 'settings-group', id: `settings-${id}` }, h('h3', { text: title }), desc ? h('p', { text: desc }) : null, ...children);
+    return h('section', { class: 'settings-group ios-group', id: `settings-${id}` },
+      h('h3', { text: title }), desc ? h('p', { class: 'small muted', text: desc }) : null, ...children);
   }
 
   function render(section) {
@@ -515,8 +516,8 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
 
     // Themes
     const current = String(app.getPref('mobile_theme', DEFAULT_THEME) || DEFAULT_THEME);
-    body.appendChild(group('theme', '外觀主題', '即時預覽並自動同步 iPhone 狀態列顏色。',
-      h('div', { class: 'theme-grid' }, THEME_ORDER.map((id) => {
+    body.appendChild(group('theme', '外觀主題', null,
+      h('div', { class: 'swatch-row' }, THEME_ORDER.map((id) => {
         const t = THEMES[id];
         return h('button', {
           type: 'button', class: `theme-opt${id === current ? ' active' : ''}`, style: { background: t.colors.panel, color: t.colors.text },
@@ -530,31 +531,31 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
     // Backup to Files
     const last = String(app.getPref('last_backup_at', '') || '');
     const txCount = app.list('transactions').length;
-    body.appendChild(group('backup', '備份到 iPhone「檔案」', '產生完整 JSON 備份，透過分享單選「儲存到檔案」存到 iCloud Drive 或本機。備份不含任何密碼或金鑰。',
+    body.appendChild(group('backup', '備份到 iPhone「檔案」', 'JSON 備份不含密碼或金鑰。',
       kv('上次備份', last ? fmtTime(last) : '尚未備份'),
       h('button', { type: 'button', class: 'btn btn-primary btn-block', style: { 'margin-top': '10px' }, text: '立即備份到「檔案」', disabled: !txCount && !app.list('accounts').length, on: { click: shareBackup } })));
 
     // Import
     const fileInput = h('input', { type: 'file', accept: '.json,application/json', hidden: true });
     fileInput.addEventListener('change', () => { const f = fileInput.files?.[0]; fileInput.value = ''; handleImportFile(f); });
-    body.appendChild(group('import', '匯入搬家檔／備份檔', '選擇電腦版「匯出手機搬家檔（JSON）」或手機備份檔。匯入前會自動保存目前帳本快照（保留最近 3 份）。',
+    body.appendChild(group('import', '匯入搬家檔／備份檔', '匯入前會自動保存快照。',
       fileInput,
       h('button', { type: 'button', class: 'btn btn-block', text: '選擇 JSON 檔案…', on: { click: () => fileInput.click() } }),
       importStatus ? h('p', { class: importStatus.ok ? 'income' : 'sheet-error', style: { margin: '10px 2px 0', 'white-space': 'pre-line' }, text: importStatus.text }) : null));
 
     // Snapshots
-    body.appendChild(group('snapshots', '匯入前快照', '每次匯入或還原前自動保存，可一鍵回到先前狀態。',
+    body.appendChild(group('snapshots', '匯入前快照', null,
       snapshots.length
-        ? h('div', null, snapshots.map((s) => {
+        ? snapshots.map((s) => {
           const created = s.created_at ?? s.createdAt ?? s.saved_at;
           const n = s.tx_count ?? s.transaction_count ?? countRows(s.bundle, 'transactions');
           const label = s.reason || s.label || s.note || `匯入前快照${s.revision !== undefined ? `（版本 ${s.revision}）` : ''}`;
-          return h('div', { class: 'snapshot-row' },
+          return h('div', { class: 'snapshot-row ios-row' },
             h('div', { class: 'snap-main' },
               h('div', { text: `${fmtTime(created)}` }),
               h('div', { class: 'muted small', text: `${label}${n !== undefined && n !== null ? ` · ${Number(n).toLocaleString('en-US')} 筆交易` : ''}` })),
-            h('button', { type: 'button', class: 'btn btn-sm', text: '還原', on: { click: () => restore(s) } }));
-        }))
+            h('button', { type: 'button', class: 'btn', text: '還原', on: { click: () => restore(s) } }));
+        })
         : h('div', { class: 'muted small', text: '目前沒有快照。' })));
 
     body.appendChild(githubGroup());
@@ -563,7 +564,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
     const recRows = recurringRows(app);
     let dueCount = 0;
     try { dueCount = pendingItems(app).length; } catch { dueCount = 0; }
-    body.appendChild(group('recurring', '定期交易管理', '房租、薪水、訂閱等固定收支；到期時可在首頁「待處理」一鍵確認入帳。',
+    body.appendChild(group('recurring', '定期交易管理', null,
       kv('規則', `${recRows.filter((r) => Number(r.active ?? 1)).length} 筆啟用 · ${recRows.filter((r) => !Number(r.active ?? 1)).length} 筆暫停${dueCount ? ` · ${dueCount} 筆到期` : ''}`),
       h('button', { type: 'button', class: 'btn btn-block', id: 'settings-open-recurring', style: { 'margin-top': '10px' }, text: '開啟定期交易管理', on: { click: () => openRecurringManager(app) } })));
 
@@ -572,7 +573,12 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
     // Diagnostics
     const d = app.diagnostics;
     const standalone = window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true;
-    body.appendChild(group('diag', '診斷', null,
+    const offlineStatus = swCachedFiles === null ? '檢查中'
+      : swCacheReady() ? `離線已就緒 (${swCachedFiles}/${swExpectedFiles || swCachedFiles})`
+        : '離線快取未完成';
+    const diagOpen = section === 'diag' || !!root.querySelector('#diag-details')?.open;
+    const details = h('details', { class: 'diag-details', id: 'diag-details', open: diagOpen },
+      h('summary', { text: `本機診斷 · ${offlineStatus}` }),
       kv('儲存空間持久化', d.persisted === true ? '✅ 已啟用（不易被系統清除）' : d.persisted === 'unsupported' ? '此瀏覽器不支援' : d.persisted === false ? '⚠️ 未授權，請加入主畫面並定期備份' : '檢查中…'),
       kv('已使用空間', d.usage !== undefined ? `${fmtBytes(d.usage)}${d.quota ? ` / ${fmtBytes(d.quota)}` : ''}` : '—'),
       kv('離線快取（Service Worker）', d.swStatus || '—'),
@@ -581,7 +587,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
         : swCacheReady()
           ? `✅ 已就緒（${swCachedFiles} / ${swExpectedFiles || swCachedFiles} 檔）`
           : `⚠️ 尚未完整快取（${swCachedFiles} / ${swExpectedFiles || '?'} 檔，請連網點下方按鈕補齊）`),
-      h('div', { class: 'kv', id: 'diag-sw-version' }, h('span', { text: '快取版本' }),
+      h('div', { class: 'kv ios-row', id: 'diag-sw-version' }, h('span', { text: '快取版本' }),
         h('span', { class: 'v', text: d.swVersion || (swCaches && swCaches.length ? swCaches.join('、') : swCaches ? '尚未快取' : '檢查中…') })),
       kv('網路狀態', navigator.onLine ? '連線中' : '離線'),
       kv('主畫面 App 模式', standalone ? '是' : '否（建議從 Safari「加入主畫面」）'),
@@ -596,7 +602,8 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
         disabled: swPrecaching,
         text: swPrecaching ? '預載離線檔案中…' : '檢查並預載離線檔案',
         on: { click: warmOfflineCache },
-      })));
+      }));
+    body.appendChild(h('section', { class: 'settings-group ios-group', id: 'settings-diag' }, details));
 
     body.appendChild(h('p', { class: 'muted small', style: { 'text-align': 'center', margin: '8px 0 0' }, text: '記帳管理 Mobile · 帳本只存在這台 iPhone（IndexedDB）' }));
 
