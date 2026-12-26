@@ -368,11 +368,10 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
   async function forceLocal() {
     const ok = await app.confirm({
       title: '以本機強制覆蓋遠端？',
-      message: '會先下載一份本機備份檔，再以手機目前的帳本覆蓋 GitHub 上的備份（遠端舊版本仍保留在 Git 歷史中）。',
-      okText: '匯出並覆蓋', danger: true,
+      message: '將以手機目前的帳本加密覆蓋 GitHub 上的備份（遠端舊版本仍完整保留在 Git 歷史紀錄中）。如需額外留存本機檔，可先取消並使用「立即備份到檔案」。',
+      okText: '強制覆蓋', danger: true,
     });
     if (!ok) return;
-    try { downloadBackup(buildBackupFile()); } catch (e) { ghMessage = { ok: false, text: `無法匯出本機備份：${e?.message || e}` }; render(); return; }
     await ghRun('覆蓋中…', async () => { await mgr().backupNow({ force: true }); return '已以本機帳本覆蓋遠端備份。'; });
   }
   const STATE_LABEL = { unconfigured: '未設定', synced: '已同步', dirty: '待上傳', syncing: '備份中…', conflict: '遠端衝突', error: '錯誤' };
@@ -411,7 +410,7 @@ export function createSettingsSheet(app, root, { onClose } = {}) {
         h('strong', { text: '遠端備份與本機不一致' }),
         h('p', { text: 'GitHub 上的備份檔已被其他裝置或版本更新（SHA 不符）。為避免覆蓋資料，自動備份已暫停，請選擇處理方式：' }),
         h('button', { type: 'button', class: 'btn btn-block', disabled: !!ghBusy, text: '下載遠端還原（先存本機快照）', on: { click: () => restoreRemote() } }),
-        h('button', { type: 'button', class: 'btn btn-danger btn-block', style: { 'margin-top': '8px' }, disabled: !!ghBusy, text: '以本機強制覆蓋（先匯出本機備份檔）', on: { click: forceLocal } })));
+        h('button', { type: 'button', class: 'btn btn-danger btn-block', style: { 'margin-top': '8px' }, disabled: !!ghBusy, text: '以本機強制覆蓋遠端', on: { click: forceLocal } })));
     }
     if (!configured || ghEditing) {
       children.push(h('div', { class: 'gh-form' },
