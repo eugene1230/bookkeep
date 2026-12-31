@@ -188,26 +188,55 @@ export function renderBarChart(container, {
   return { svg, scrub };
 }
 
-/** Line chart: points [{label, value}], area fill + scrub crosshair (Phase 2 & Phase 3 growth curves). */
-export function renderLineChart(container, { points = [], color = 'var(--accent)', formatValue, privacyMode = false, height = 180, compact = false } = {}) {
-  const W = 360; const H = Math.max(76, Number(height) || 180); const top = compact ? 11 : 14; const bottom = compact ? 20 : 24; const left = 6; const right = 6;
+let gradSeq = 0;
+
+/** Line chart: points [{label, value}], gradient area fill + scrub crosshair (Phase 2 & Phase 3 growth curves). */
+export function renderLineChart(container, {
+  points = [], color = 'var(--accent)', formatValue, privacyMode = false, height = 180, compact = false, tightScale = false,
+} = {}) {
+  const W = 360; const H = Math.max(76, Number(height) || 180); const top = compact ? 14 : 16; const bottom = compact ? 22 : 24; const left = 6; const right = 6;
   const n = points.length;
   const { wrap, readout } = chartShell(container, compact ? 'chart-line chart-compact' : 'chart-line', '沒有資料', n > 0);
   const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chart-svg scrub-svg', role: 'img', 'aria-label': '折線圖' });
   const vals = points.map((p) => Number(p.value) || 0);
-  const max = Math.max(...vals, 0); const min = Math.min(...vals, 0);
+  const rawMax = n ? Math.max(...vals) : 0;
+  const rawMin = n ? Math.min(...vals) : 0;
+  let max = Math.max(rawMax, 0);
+  let min = Math.min(rawMin, 0);
+  let baseVal = 0;
+  if (tightScale && n > 0 && rawMin > 0) {
+    const diff = rawMax - rawMin;
+    const pad = diff > 1e-6 ? diff : Math.max(1, rawMax * 0.08);
+    min = Math.max(0, rawMin - pad * 0.35);
+    max = rawMax + pad * 0.2;
+    baseVal = min;
+  }
   const span = max - min || 1;
   const y = (v) => top + ((max - v) / span) * (H - top - bottom);
   const xAt = (i) => (n <= 1 ? W / 2 : left + ((W - left - right) * i) / (n - 1));
-  svg.appendChild(svgEl('line', { x1: left, x2: W - right, y1: y(0), y2: y(0), class: 'chart-axis' }));
+  const baseY = y(baseVal);
+  const gradId = `bk-area-grad-${++gradSeq}`;
+  const defs = svgEl('defs');
+  const grad = svgEl('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' });
+  grad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': color, 'stop-opacity': '0.26' }));
+  grad.appendChild(svgEl('stop', { offset: '100%', 'stop-color': color, 'stop-opacity': '0.02' }));
+  defs.appendChild(grad);
+  svg.appendChild(defs);
+  svg.appendChild(svgEl('line', { x1: left, x2: W - right, y1: baseY, y2: baseY, class: 'chart-axis' }));
   if (n) {
     const pts = vals.map((v, i) => `${xAt(i).toFixed(1)},${y(v).toFixed(1)}`);
-    svg.appendChild(svgEl('polygon', { points: `${xAt(0)},${y(0)} ${pts.join(' ')} ${xAt(n - 1)},${y(0)}`, fill: color, class: 'chart-area' }));
+    svg.appendChild(svgEl('polygon', {
+      points: `${xAt(0)},${baseY.toFixed(1)} ${pts.join(' ')} ${xAt(n - 1)},${baseY.toFixed(1)}`,
+      fill: `url(#${gradId})`,
+    }));
     svg.appendChild(svgEl('polyline', { points: pts.join(' '), fill: 'none', stroke: color, class: 'chart-line-path' }));
     for (const i of xLabelIndices(n, 5)) {
-      svg.appendChild(svgEl('text', { x: Math.min(W - 18, Math.max(18, xAt(i))), y: H - 7, 'text-anchor': 'middle', class: 'chart-label' }, points[i].label));
+      svg.appendChild(svgEl('text', { x: Math.min(W - 18, Math.max(18, xAt(i))), y: H - 6, 'text-anchor': 'middle', class: 'chart-label' }, points[i].label));
     }
-    svg.appendChild(svgEl('text', { x: W - right, y: top - 3, 'text-anchor': 'end', class: 'chart-label' }, privacyMode ? MASK : fmt(formatValue, max)));
+    svg.appendChild(svgEl('text', { x: W - right, y: top - 3, 'text-anchor': 'end', class: 'chart-label' }, privacyMode ? MASK : fmt(formatValue, rawMax)));
+    if (tightScale && rawMin > 0 && rawMax !== rawMin) {
+      svg.appendChild(svgEl('text', { x: W - right, y: baseY - 4, 'text-anchor': 'end', class: 'chart-label' }, privacyMode ? MASK : fmt(formatValue, rawMin)));
+    }
   }
   const dot = svgEl('circle', { r: 4.5, fill: color, class: 'chart-dot', visibility: 'hidden' });
   svg.appendChild(dot);

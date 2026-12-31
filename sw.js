@@ -7,7 +7,7 @@
  * Not precached on purpose: sw.js itself (served no-cache), _headers, .nojekyll and release.py.
  * All paths are relative so the app works at a GitHub Pages subpath (https://<user>.github.io/<repo>/).
  */
-const CACHE_NAME = "bk-mobile-dad1afdd";
+const CACHE_NAME = "bk-mobile-84c7c7f0";
 const CACHE_PREFIX = 'bk-mobile-';
 let openCachePromise = null;
 

@@ -61,6 +61,9 @@ export function txCard(app, tx, { onTap, extra, hideDate = false } = {}) {
   const { h } = app;
   const d = app.txDisplay(tx);
   const note = String(tx.note || '').trim();
+  const feeCur = tx.type === '轉帳' ? app.currencyOf(tx.from_account)
+    : tx.type === '投資' ? app.currencyOf(String(tx.from_account).startsWith('SEC:') ? tx.to_account : tx.from_account)
+    : app.currencyOf(tx.account);
   const activate = () => (onTap ? onTap(tx) : app.openEdit(tx));
   return h('div', {
     role: 'button', tabindex: '0', class: `tx-card${Number(tx.report_excluded) ? ' excluded' : ''}`, style: { '--icon-color': d.color },
@@ -77,6 +80,7 @@ export function txCard(app, tx, { onTap, extra, hideDate = false } = {}) {
       h('span', { class: `tx-amt ${d.cls}`, text: d.amount })),
     h('span', { class: 'tx-line2' },
       h('span', { class: 'ellipsis', text: [d.account, note].filter(Boolean).join(' · ') || ' ' }),
+      Number(tx.fee) > 0 ? h('span', { class: 'tag', text: `手續費 ${app.money(tx.fee, feeCur)}` }) : null,
       tx.report_month && tx.type === '支出' ? h('span', { class: 'tag', text: `歸屬 ${tx.report_month}` }) : null,
       Number(tx.receivable_amount) > 0 ? h('span', { class: 'tag', text: '代墊' }) : null,
       Number(tx.report_excluded) ? h('span', { class: 'tag', text: '不計' }) : null,
@@ -169,8 +173,9 @@ function cashflowCard(app) {
     color: cf.projected < 0 ? 'var(--expense)' : 'var(--accent)',
     formatValue: (v) => app.money(v, cur, { mask: false }),
     privacyMode: app.privacy,
-    height: 120,
+    height: 180,
     compact: true,
+    tightScale: true,
   });
   const events = cf.events.slice().sort((a, b) => a.date.localeCompare(b.date));
   if (events.length) {
@@ -396,7 +401,7 @@ export function render(app, root) {
     pop));
 
   // Clean single-screen Hero
-  const toHistory = (type) => app.navigate('history', { type, start: range.start, end: range.end, month: range.month || '', resetScroll: true });
+  const toHistory = (type) => app.navigate('history', { type, start: range.start, end: range.end, month: range.month || '', reportContext: true, basis, currency: ui.currency, resetScroll: true });
   wrap.appendChild(h('section', { class: 'hero home-hero' },
     h('div', { class: 'home-hero-top' },
       h('span', { class: 'hero-label', text: `${ui.mode === '日' ? '本日' : ui.mode === '週' ? '本週' : ui.mode === '月' ? '本月' : '本年'}結餘${ui.currency ? `（${ui.currency}）` : ''}` }),

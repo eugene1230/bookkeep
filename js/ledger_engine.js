@@ -445,6 +445,7 @@ export function searchHistory(state, filters = {}) {
     month = "全部", monthPinned = false, rangeStart = filters.start, rangeEnd = filters.end,
     type = "全部", account = "全部", needle = filters.query ?? filters.keyword ?? "",
     sort = "", reportContext = false, reportBasis = "歸屬月份", currency = null,
+    mainCategory = "", subCategory = "",
   } = filters;
   const term = String(needle).trim().toLowerCase();
   const range = Boolean(rangeStart && rangeEnd);
@@ -466,7 +467,12 @@ export function searchHistory(state, filters = {}) {
     if (currencyFilter && accountCurrency(state, cash) !== currencyFilter) continue;
     if (selectedAccount && ![tx.account, tx.from_account, tx.to_account].includes(selectedAccount)) continue;
     const anyType = !type || type === "全部";
-    const entries = reportContext ? reportEntries(state, tx, realized, currency).filter(entry => anyType || entry[0] === type) : [];
+    const entries = reportContext
+      ? reportEntries(state, tx, realized, currency).filter(entry =>
+          (anyType || entry[0] === type) &&
+          (!mainCategory || entry[1] === mainCategory) &&
+          (!subCategory || entry[2] === subCategory))
+      : [];
     if (reportContext ? !entries.length : !anyType && tx.type !== type) continue;
     if (term) {
       const cross = tx.type === "轉帳" || tx.type === "投資";

@@ -27,11 +27,11 @@ MOBILE = Path(__file__).resolve().parent
 SW = MOBILE / "sw.js"
 
 # Not part of the precache / content hash.
-NOT_ASSETS = {"sw.js", "release.py", "_headers", ".nojekyll"}
+NOT_ASSETS = {"sw.js", "release.py", "_headers", ".nojekyll", ".gitignore", "README.md"}
 SKIP_DIRS = {"__pycache__", ".git", "node_modules", "github_quotes"}
 SKIP_SUFFIXES = {".pyc", ".pyo", ".zip"}
 # Not part of the upload zip.
-NOT_IN_ZIP = {"release.py"}
+NOT_IN_ZIP = {"release.py", ".gitignore"}
 
 TEXT_SUFFIXES = {".html", ".js", ".css", ".webmanifest", ".json", ".svg"}
 CACHE_RE = re.compile(r'const CACHE_NAME = "bk-mobile-[0-9a-z]+";')

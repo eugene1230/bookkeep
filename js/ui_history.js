@@ -12,6 +12,7 @@ const currentMonth = () => new Date().toISOString().slice(0, 7);
 const ui = {
   query: '', month: null, monthPinned: false, type: '全部', account: '全部', sort: SORTS[0],
   start: '', end: '', visibleLimit: PAGE_SIZE, filterOpen: false,
+  reportContext: false, basis: '歸屬月份', currency: '', mainCategory: '', subCategory: '',
 };
 let openSwipe = null;
 
@@ -39,6 +40,8 @@ function localSearch(app, f) {
   else if (f.month && f.month !== '全部' && !searchingAllMonths) rows = rows.filter((t) => String(t.tx_date).startsWith(f.month));
   if (f.type !== '全部') rows = rows.filter((t) => t.type === f.type);
   if (f.account !== '全部') rows = rows.filter((t) => [t.account, t.from_account, t.to_account].includes(f.account));
+  if (f.mainCategory) rows = rows.filter((t) => (t.main || '未分類') === f.mainCategory);
+  if (f.subCategory) rows = rows.filter((t) => (t.sub || '未分類') === f.subCategory);
   if (q) {
     const terms = q.split(/\s+/).filter(Boolean);
     rows = rows.filter((t) => {
@@ -57,6 +60,8 @@ function runSearch(app) {
   const filters = {
     query: ui.query, keyword: ui.query, month: ui.month, monthPinned: ui.monthPinned,
     type: ui.type, account: ui.account, sort: ui.sort, start: ui.start, end: ui.end,
+    reportContext: ui.reportContext, reportBasis: ui.basis, currency: ui.currency || null,
+    mainCategory: ui.mainCategory, subCategory: ui.subCategory,
   };
   if (typeof ledger.searchHistory === 'function') {
     try {
@@ -75,7 +80,7 @@ function runSearch(app) {
 
 function applyParams(params) {
   if (!params || params.__consumed) return;
-  const keys = ['account', 'type', 'month', 'start', 'end', 'query'];
+  const keys = ['account', 'type', 'month', 'start', 'end', 'query', 'mainCategory', 'subCategory', 'reportContext'];
   if (!keys.some((k) => params[k])) return;
   ui.query = params.query || '';
   ui.type = params.type || '全部';
@@ -84,6 +89,11 @@ function applyParams(params) {
   ui.end = params.month ? '' : (params.end || '');
   ui.month = params.month || '全部';
   ui.monthPinned = !!params.month;
+  ui.reportContext = !!params.reportContext;
+  ui.basis = params.basis || '歸屬月份';
+  ui.currency = params.currency || '';
+  ui.mainCategory = params.mainCategory || '';
+  ui.subCategory = params.subCategory || '';
   ui.visibleLimit = PAGE_SIZE;
   params.__consumed = true;
 }
@@ -124,7 +134,12 @@ function showActions(app, tx) {
 
 // ------------------------------------------------------------ swipe
 function closeSwipe() {
-  if (openSwipe) { openSwipe.style.transform = ''; openSwipe.dataset.open = ''; openSwipe = null; }
+  if (openSwipe) {
+    openSwipe.style.transform = '';
+    openSwipe.dataset.open = '';
+    openSwipe.closest('.tx-wrap')?.classList.remove('swiping');
+    openSwipe = null;
+  }
 }
 function attachSwipe(card) {
   let sx = 0; let sy = 0; let dx = 0; let mode = ''; let base = 0;
@@ -145,6 +160,7 @@ function attachSwipe(card) {
     e.preventDefault();
     dx = mx;
     const x = Math.max(-SWIPE_OPEN - 30, Math.min(0, base + dx));
+    card.closest('.tx-wrap')?.classList.toggle('swiping', x < -1);
     card.classList.add('dragging');
     card.style.transform = `translateX(${x}px)`;
   }, { passive: false });
@@ -157,10 +173,12 @@ function attachSwipe(card) {
     if (x < -SWIPE_OPEN / 3) {
       card.style.transform = `translateX(${-SWIPE_OPEN}px)`;
       card.dataset.open = '1';
+      card.closest('.tx-wrap')?.classList.add('swiping');
       openSwipe = card;
     } else {
       card.style.transform = '';
       card.dataset.open = '';
+      card.closest('.tx-wrap')?.classList.remove('swiping');
       if (openSwipe === card) openSwipe = null;
     }
   };
@@ -290,6 +308,16 @@ export function render(app, root, params) {
       }
     }
     if (ui.start && ui.end) addClear(`期間 ${ui.start.slice(5)}～${ui.end.slice(5)} ✕`, clearRange);
+    if (ui.mainCategory) {
+      const catText = ui.subCategory ? `${ui.mainCategory} / ${ui.subCategory}` : ui.mainCategory;
+      addClear(`${catText}${ui.currency ? ` · ${ui.currency}` : ''} ✕`, () => {
+        ui.mainCategory = ''; ui.subCategory = ''; ui.currency = ''; ui.reportContext = false;
+      });
+    } else if (ui.reportContext) {
+      addClear(`${ui.currency ? `${ui.currency} · ` : ''}${ui.basis} ✕`, () => {
+        ui.currency = ''; ui.reportContext = false;
+      });
+    }
   }
 
   function renderList() {
@@ -301,9 +329,10 @@ export function render(app, root, params) {
     searchScope.hidden = !searchingAllMonths;
 
     if (!rows.length) {
+      const filtered = !!(ui.query || ui.mainCategory || ui.reportContext);
       listBox.replaceChildren(h('div', { class: 'empty' },
-        h('div', { text: ui.query ? '找不到符合的記錄' : '這段期間沒有記錄' }),
-        ui.query ? null : h('button', { type: 'button', class: 'btn btn-primary', text: '記一筆', on: { click: () => app.openEntry() } })));
+        h('div', { text: filtered ? '找不到符合的記錄' : '這段期間沒有記錄' }),
+        filtered ? null : h('button', { type: 'button', class: 'btn btn-primary', text: '記一筆', on: { click: () => app.openEntry() } })));
       return;
     }
     const byDate = ui.sort === SORTS[0] || ui.sort === SORTS[1];

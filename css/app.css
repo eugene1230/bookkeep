@@ -307,10 +307,12 @@ input, select, textarea { font-size: 16px; }
 /* ---------- Transaction cards ---------- */
 .tx-list { display: flex; flex-direction: column; gap: 8px; }
 .tx-day { font-size: 13px; color: var(--muted); font-weight: 600; margin: 10px 4px 2px; display: flex; justify-content: space-between; }
-.tx-wrap { position: relative; border-radius: var(--radius-sm); overflow: hidden; background: var(--panel2); }
+.tx-wrap { position: relative; border-radius: var(--radius-sm); overflow: hidden; background: var(--panel); }
 .tx-actions {
   position: absolute; top: 0; right: 0; bottom: 0; display: flex; align-items: stretch;
 }
+.tx-wrap:not(.swiping) .tx-actions { visibility: hidden; pointer-events: none; }
+.ios-group > .tx-wrap.ios-row .tx-card { border-radius: 0; }
 .tx-actions button { width: 76px; font-size: 14px; font-weight: 700; color: #fff; }
 .tx-actions .act-copy { background: #6366F1; }
 .tx-actions .act-exclude { background: #8B8BA3; }
@@ -322,7 +324,9 @@ input, select, textarea { font-size: 16px; }
   transition: transform .18s ease; will-change: transform; text-align: left; width: 100%;
 }
 .tx-card.dragging { transition: none; }
-.tx-card.excluded { opacity: .62; }
+.tx-card.excluded > .tx-icon,
+.tx-card.excluded > .tx-main,
+.tx-card.excluded > .tx-more { opacity: .56; }
 .tx-icon {
   width: 38px; height: 38px; border-radius: 11px; flex: none;
   display: flex; align-items: center; justify-content: center; font-size: 19px;
@@ -640,7 +644,7 @@ body.route-home .view {
   display: flex; flex-direction: column;
 }
 .home-screen > .cashflow-card .cf-chart .scrub-svg {
-  flex: 1; height: 100%; min-height: 64px; max-height: 190px;
+  flex: 1; height: 100%; min-height: 84px; max-height: 260px;
 }
 
 /* Home: one compact row — ‹ period ▾ › · currency pill */
@@ -697,7 +701,7 @@ body.route-home .view {
 .cf-stats .stat-label { font-size: 12px; }
 .cf-stats .stat-value { font-size: 12.5px; font-weight: 600; }
 .cf-chart { margin-top: 2px; }
-.chart-compact .scrub-svg { height: 120px; }
+.chart-compact .scrub-svg { height: 100%; }
 .cf-events-modal { max-height: 48vh; overflow-y: auto; }
 .cf-event-bar {
   display: grid; grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 6px; align-items: center;

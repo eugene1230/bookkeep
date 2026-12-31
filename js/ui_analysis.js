@@ -173,13 +173,18 @@ function renderCategory(app, root) {
   const colored = items.map((it, i) => ({ ...it, color: colorFor(app, it.name, i, ui.drill) }));
   const open = (it) => {
     if (it.isOther) return;
-    if (!ui.drill && !DERIVED_MAINS.has(it.name)) { ui.drill = it.name; app.rerender(); return; }
-    const main = ui.drill || it.name;
-    const sub = ui.drill ? it.name : '';
-    const query = DERIVED_MAINS.has(main) ? '' : sub && sub !== '未分類' ? `${main} ${sub}` : main;
+    if (!ui.drill) { ui.drill = it.name; app.rerender(); return; }
+    const main = ui.drill;
+    const sub = it.name;
     app.navigate('history', {
       ...(ui.periodMode === '月' ? { month: ui.value } : { start: range.start, end: range.end }),
-      type: DERIVED_MAINS.has(main) ? '' : ui.txType, query, basis: ui.basis, currency: ui.currency, resetScroll: true,
+      type: DERIVED_MAINS.has(main) ? '' : ui.txType,
+      mainCategory: main,
+      subCategory: sub,
+      reportContext: true,
+      basis: ui.basis,
+      currency: ui.currency,
+      resetScroll: true,
     });
   };
   if (!collapsed) {
@@ -232,7 +237,7 @@ function renderTrend(app, root) {
   const series = trendSeries(app);
   const total = series.reduce((s, r) => s + r.value, 0);
   const toHistory = (row) => app.navigate('history', {
-    start: row.start, end: row.end, type: ui.metric === '結餘' ? '' : ui.metric, basis, currency: ui.currency, resetScroll: true,
+    start: row.start, end: row.end, type: ui.metric === '結餘' ? '' : ui.metric, reportContext: true, basis, currency: ui.currency, resetScroll: true,
   });
   const card = h('section', { class: 'card analysis-card' });
   card.appendChild(h('div', { class: 'card-head' },

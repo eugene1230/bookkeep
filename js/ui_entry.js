@@ -211,7 +211,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       const ms = mains(mode);
       form.main = ms.includes(mem.main) ? mem.main : (ms[0] || '');
       const ss = subs(mode, form.main);
-      form.sub = ss.includes(mem.sub) ? mem.sub : '';
+      form.sub = ss.includes(mem.sub) ? mem.sub : (ss[0] || '');
     } else if (mode === '轉帳') {
       form.from_account = valid(mem.from) || form.from_account || accts[0] || '';
       form.to_account = valid(mem.to) || accts.find((n) => n !== form.from_account) || '';
@@ -875,12 +875,12 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       const ms = mains(f.mode);
       const ss = subs(f.mode, f.main);
       const mainSel = select('main', ms.map((m) => ({ value: m, label: `${app.categoryIcon(m, f.mode)} ${m}` })), { placeholder: '選擇主分類' });
-      mainSel.addEventListener('change', () => { form.sub = ''; render(); });
+      mainSel.addEventListener('change', () => { form.sub = subs(f.mode, form.main)[0] || ''; scheduleDraft(); render(); });
       group.append(
         dateRow,
         row('帳戶', select('account', acctOpts, { rerender: true, placeholder: accts.length ? undefined : '請先新增帳戶' }), { cls: 'account-row' }),
         row('主分類', mainSel, { cls: 'main-row' }),
-        row('子分類', select('sub', ss, { placeholder: ss.length ? '（不指定）' : '（無）' }), { cls: 'sub-row', hidden: !ss.length && !f.sub }),
+        row('子分類', select('sub', ss, !f.sub && ss.length ? { placeholder: '（無）' } : {}), { cls: 'sub-row', hidden: !ss.length && !f.sub }),
         noteRow);
     } else if (f.mode === '轉帳') {
       const fc = app.currencyOf(f.from_account); const tc = app.currencyOf(f.to_account);
@@ -928,7 +928,7 @@ export function createEntrySheet(app, root, { onClose } = {}) {
 
     // 更多選項 (collapsed unless something non-default is set)
     const adv = h('details', { class: 'advanced' });
-    const hasAdvanced = !!(f.fee || f.report_month || f.split || f.report_excluded || (f.project && f.project !== DEFAULT_PROJECT));
+    const hasAdvanced = !!(f.fee || f.report_month || f.split || f.report_excluded);
     adv.open = advOpen || hasAdvanced;
     adv.addEventListener('toggle', () => { advOpen = adv.open; });
     const advBody = h('div', { class: 'adv-body' });
@@ -971,10 +971,6 @@ export function createEntrySheet(app, root, { onClose } = {}) {
       const exSwitch = bindInput(h('input', { type: 'checkbox', checked: f.report_excluded }), 'report_excluded', { rerender: true });
       advBody.appendChild(h('label', { class: 'check-row' }, h('span', { text: '整筆不列入報表' }), h('span', { class: 'switch' }, exSwitch, h('span'))));
     }
-    advBody.appendChild(field('專案', bindInput(h('input', {
-      class: 'input', type: 'text', placeholder: DEFAULT_PROJECT, autocomplete: 'off', enterkeyhint: 'done',
-      value: f.project && f.project !== DEFAULT_PROJECT ? f.project : '',
-    }), 'project', { transform: (v) => (String(v).trim() ? v : DEFAULT_PROJECT) })));
     adv.append(h('summary', null,
       h('span', { text: '更多選項' }),
       h('span', { class: 'adv-summary-meta', text: hasAdvanced ? '已設定' : `手續費${f.mode === '支出' ? '、歸屬月份、代墊' : ''}` })), advBody);
