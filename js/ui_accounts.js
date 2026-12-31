@@ -491,73 +491,97 @@ async function updateFx(app, holdings) {
   }
 }
 
-async function syncGithubQuotes(app, holdings, { triggerRefresh = false } = {}) {
-  if (!holdings.length) { app.toast('目前沒有持股'); return; }
-  if (navigator.onLine === false) { app.alert('目前離線', '請連線後再更新股價；現有股價維持不變。'); return; }
+export async function autoSyncGithubQuotes(app) {
+  const holdings = invest.investmentSummary(app.store.state).rows;
+  if (!holdings.length) return false;
+  return syncGithubQuotes(app, holdings, { silent: true });
+}
+
+async function syncGithubQuotes(app, holdings, { triggerRefresh = false, silent = false } = {}) {
+  if (!holdings.length) { if (!silent) app.toast('目前沒有持股'); return false; }
+  if (navigator.onLine === false) { if (!silent) app.alert('目前離線', '請連線後再更新股價；現有股價維持不變。'); return false; }
   const cfg = await app.backup?.getConfig?.().catch(() => null);
   if (!cfg?.enabled || typeof app.backup?.readRepoJson !== 'function') {
-    app.alert('尚未綁定 GitHub 私人倉庫', '請先到右上角「⚙ 設定與備份」綁定你的私人倉庫（bookkeep-backup），即可自動拉取排程抓好的股價。');
-    return;
+    if (!silent) app.alert('尚未綁定 GitHub 私人倉庫', '請先到右上角「⚙ 設定與備份」綁定你的私人倉庫（bookkeep-backup），即可自動拉取排程抓好的股價。');
+    return false;
   }
-  ui.quoteBusy = true; app.rerender();
+  if (ui.quoteBusy) return false;
+  if (!silent) { ui.quoteBusy = true; app.rerender(); }
   try {
     const wanted = [...new Set(holdings.map((h) => String(h.ticker || '').trim()).filter(Boolean))];
     let triggered = false;
-    const curTickers = await app.backup.readRepoJson('quotes/tickers.json');
-    const existingList = Array.isArray(curTickers?.data?.tickers) ? curTickers.data.tickers
-      : Array.isArray(curTickers?.data) ? curTickers.data : [];
-    const norm = (arr) => [...new Set(arr.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean))].sort().join(',');
-    if (!curTickers.exists || norm(existingList) !== norm(wanted) || triggerRefresh) {
-      await app.backup.writeRepoJson('quotes/tickers.json', {
-        tickers: wanted,
-        requested_at: new Date().toISOString(),
-      }, 'chore: sync bookkeep held tickers');
-      triggered = true;
-    }
-    if (triggerRefresh) {
-      app.toast('已通知 GitHub 私人倉庫重抓股價，約 20 秒後再點「自動抓股價」即可匯入', { duration: 5000 });
-      return;
+    if (!silent) {
+      const curTickers = await app.backup.readRepoJson('quotes/tickers.json');
+      const existingList = Array.isArray(curTickers?.data?.tickers) ? curTickers.data.tickers
+        : Array.isArray(curTickers?.data) ? curTickers.data : [];
+      const norm = (arr) => [...new Set(arr.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean))].sort().join(',');
+      if (!curTickers.exists || norm(existingList) !== norm(wanted) || triggerRefresh) {
+        await app.backup.writeRepoJson('quotes/tickers.json', {
+          tickers: wanted,
+          requested_at: new Date().toISOString(),
+        }, 'chore: sync bookkeep held tickers');
+        triggered = true;
+      }
+      if (triggerRefresh) {
+        app.toast('已通知 GitHub 私人倉庫重抓股價，約 20 秒後再點「自動抓股價」即可匯入', { duration: 5000 });
+        return true;
+      }
     }
     const latest = await app.backup.readRepoJson('quotes/latest.json');
     if (!latest.exists || !latest.data?.quotes) {
-      app.alert(
-        triggered ? '已送出持股清單' : '尚無遠端報價檔',
-        triggered
-          ? `已將目前 ${wanted.length} 檔持股同步到私人倉庫（quotes/tickers.json）。\n若已完成 Actions 腳本設定，約 20 秒後再點一次「自動抓股價」即可匯入最新價格！`
-          : '私人倉庫中尚未找到 quotes/latest.json，請確認已上傳 .github/workflows/update_quotes.yml 與 quotes/fetch_quotes.py。',
-      );
-      return;
+      if (!silent) {
+        app.alert(
+          triggered ? '已送出持股清單' : '尚無遠端報價檔',
+          triggered
+            ? `已將目前 ${wanted.length} 檔持股同步到私人倉庫（quotes/tickers.json）。\n若已完成 Actions 腳本設定，約 20 秒後再點一次「自動抓股價」即可匯入最新價格！`
+            : '私人倉庫中尚未找到 quotes/latest.json，請確認已上傳 .github/workflows/update_quotes.yml 與 quotes/fetch_quotes.py。',
+        );
+      }
+      return false;
     }
-    const applied = await invest.applyStockQuotes(app.store, latest.data.quotes);
     let fxApplied = 0;
+    let fxHistory = 0;
     if (latest.data.fx && Object.keys(latest.data.fx).length) {
       const fxRes = await invest.applyFxRates(app.store, latest.data.fx);
       fxApplied = Number(fxRes?.updatedCount || 0);
+      fxHistory = Number(fxRes?.historyCount || 0);
     }
+    const applied = await invest.applyStockQuotes(app.store, latest.data.quotes);
+    const stockHistory = Number(applied?.historyCount || 0);
     const stamp = String(latest.data.updated_at || '').slice(0, 10);
     const errs = Array.isArray(latest.data.errors) ? latest.data.errors : [];
     const errText = errs.length ? `；未取得 ${errs.length} 檔` : '';
     const trigText = triggered ? '（已同步新持股清單，約 20 秒後可再點一次取新價）' : '';
-    if (!applied.updatedCount && !fxApplied) {
-      app.toast(`股價已是最新（遠端更新 ${stamp || '—'}）${errText}${trigText}`, {
-        duration: 4800,
-        actionLabel: '請求重抓',
-        onAction: () => syncGithubQuotes(app, holdings, { triggerRefresh: true }),
-      });
-      return;
+    if (!applied.updatedCount && !fxApplied && !stockHistory && !fxHistory) {
+      if (!silent) {
+        app.toast(`股價已是最新（遠端更新 ${stamp || '—'}）${errText}${trigText}`, {
+          duration: 4800,
+          actionLabel: '請求重抓',
+          onAction: () => syncGithubQuotes(app, holdings, { triggerRefresh: true }),
+        });
+      }
+      return true;
     }
     const parts = [];
     if (applied.updatedCount) parts.push(`${applied.updatedCount} 檔股價`);
+    if (stockHistory > applied.updatedCount) parts.push(`補齊 ${stockHistory} 筆歷史收盤`);
     if (fxApplied) parts.push(`${fxApplied} 項匯率`);
+    else if (fxHistory) parts.push(`補齊 ${fxHistory} 筆歷史匯率`);
+    if (silent) {
+      app.toast(`已自動同步 ${parts.join('、')}${stamp ? `（${stamp}）` : ''}`, { duration: 3600 });
+      return true;
+    }
     app.toast(`已更新 ${parts.join('、')}${stamp ? `（${stamp}）` : ''}${errText}${trigText}`, {
       duration: 4800,
       actionLabel: '請求重抓',
       onAction: () => syncGithubQuotes(app, holdings, { triggerRefresh: true }),
     });
+    return true;
   } catch (e) {
-    app.alert('自動抓股價失敗', `${String(e?.message || e)}\n現有股價維持不變。`);
+    if (!silent) app.alert('自動抓股價失敗', `${String(e?.message || e)}\n現有股價維持不變。`);
+    return false;
   } finally {
-    ui.quoteBusy = false; app.rerender();
+    if (!silent) { ui.quoteBusy = false; app.rerender(); }
   }
 }
 

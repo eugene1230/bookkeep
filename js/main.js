@@ -520,6 +520,32 @@ function updateSyncDot(status = backupStatus()) {
 }
 
 // ---------------------------------------------------------------- GitHub encrypted auto-backup
+const QUOTES_AUTO_SYNC_KEY = 'bk_quotes_auto_sync_at';
+const QUOTES_AUTO_SYNC_MS = 2 * 60 * 60 * 1000;
+let quotesSyncInFlight = false;
+
+async function maybeAutoSyncQuotes() {
+  if (quotesSyncInFlight || navigator.onLine === false || !app.backup?.getConfig) return;
+  try {
+    const last = Number(localStorage.getItem(QUOTES_AUTO_SYNC_KEY) || 0);
+    if (Number.isFinite(last) && Date.now() - last < QUOTES_AUTO_SYNC_MS) return;
+  } catch { /* ignore */ }
+  const hasInvest = app.list('securities').length > 0 || app.list('transactions').some((tx) => tx.type === '投資');
+  if (!hasInvest) return;
+  quotesSyncInFlight = true;
+  try {
+    const cfg = await app.backup.getConfig();
+    if (!cfg?.enabled) return;
+    const mod = await loadRouteMod('accounts');
+    const ok = await mod?.autoSyncGithubQuotes?.(app);
+    if (ok) {
+      try { localStorage.setItem(QUOTES_AUTO_SYNC_KEY, String(Date.now())); } catch { /* ignore */ }
+    }
+  } catch { /* quiet background sync */ } finally {
+    quotesSyncInFlight = false;
+  }
+}
+
 async function initBackup() {
   try {
     const mod = await import('./crypto_backup.js');
@@ -533,11 +559,18 @@ async function initBackup() {
     return;
   }
   const flush = () => { try { app.backup?.flushIfDirty?.(); } catch (e) { console.error(e); } };
-  window.addEventListener('online', () => { if (String(app.getPref('sync_dirty', '0')) === '1') app.backup?.scheduleDebouncedBackup?.(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+  window.addEventListener('online', () => {
+    if (String(app.getPref('sync_dirty', '0')) === '1') app.backup?.scheduleDebouncedBackup?.();
+    maybeAutoSyncQuotes();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flush();
+    else if (document.visibilityState === 'visible') maybeAutoSyncQuotes();
+  });
   window.addEventListener('pagehide', flush);
   onStoreChange();
   refreshBanner();
+  maybeAutoSyncQuotes();
 }
 function onStoreChange() {
   const dirty = String(app.getPref('sync_dirty', '0')) === '1';

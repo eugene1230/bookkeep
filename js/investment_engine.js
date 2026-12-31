@@ -299,24 +299,145 @@ function upsertQuotes(store, history) {
   const key = row => [row.record_date, row.type, row.code, row.quote].join("\0");
   const positions = new Map(rows.map((row, index) => [key(row), index]));
   let seq = nextMarketSeq(history);
+  const put = (quote) => {
+    const target = key(quote);
+    const index = positions.get(target) ?? rows.length;
+    const row = { ...quote, seq: rows[index]?.seq ?? seq++ };
+    positions.set(target, index);
+    rows[index] = row;
+    store.put(row);
+    return true;
+  };
   return {
     rows,
-    put(quote) {
-      const target = key(quote);
-      const index = positions.get(target) ?? rows.length;
-      const row = { ...quote, seq: rows[index]?.seq ?? seq++ };
-      positions.set(target, index);
-      rows[index] = row;
-      store.put(row);
+    put,
+    putIfChanged(quote, eps = 1e-9) {
+      const existing = rows[positions.get(key(quote))];
+      if (existing && Math.abs((existing.value ?? 0) - (quote.value ?? 0)) <= eps
+          && Math.abs((existing.cost_twd ?? 0) - (quote.cost_twd ?? 0)) <= eps) {
+        return false;
+      }
+      return put(quote);
     },
   };
 }
 
-function savePortfolio(state, quotes, date, now) {
+function savePortfolio(state, quotes, date, now, { ifChanged = false } = {}) {
   const valuation = investmentSummary({ ...state, market_history: quotes.rows });
   const sources = [...new Set(valuation.rows.filter(row => row.include_networth && row.source).map(row => row.source))];
-  quotes.put({ record_date: date, type: "PORTFOLIO", code: "TOTAL", quote: BASE_CURRENCY, value: valuation.market_value_twd,
-    cost_twd: valuation.total_cost_twd, source: sources.join(" | ").slice(0, 3000), updated_at: now });
+  const row = { record_date: date, type: "PORTFOLIO", code: "TOTAL", quote: BASE_CURRENCY, value: valuation.market_value_twd,
+    cost_twd: valuation.total_cost_twd, source: sources.join(" | ").slice(0, 3000), updated_at: now };
+  return ifChanged ? quotes.putIfChanged(row, 1e-6) : quotes.put(row);
+}
+
+function rebuildPortfolioSnapshots(state, quotes, startDate, endDate, now) {
+  if (!startDate || !endDate || endDate < startDate) return 0;
+  const securities = new Map(state.securities.map(row => [row.ticker, {
+    currency: String(row.currency || BASE_CURRENCY).toUpperCase(),
+    include: row.include_networth !== 0 && row.include_networth !== false,
+  }]));
+  const stockByDay = new Map();
+  const fxByDay = new Map();
+  const sortedHistory = [...quotes.rows].sort((a, b) => a.record_date.localeCompare(b.record_date) || a.seq - b.seq);
+  for (const row of sortedHistory) {
+    if (!row.record_date || row.record_date > endDate || !(row.value > 0)) continue;
+    const type = row.type.toUpperCase();
+    if (type === "STOCK") {
+      if (!stockByDay.has(row.record_date)) stockByDay.set(row.record_date, []);
+      stockByDay.get(row.record_date).push([row.code, row.value]);
+    } else if (type === "FX" && row.quote.toUpperCase() === BASE_CURRENCY) {
+      if (!fxByDay.has(row.record_date)) fxByDay.set(row.record_date, []);
+      fxByDay.get(row.record_date).push([row.code.toUpperCase(), row.value]);
+    }
+  }
+  const txByDay = new Map();
+  const investments = state.transactions
+    .filter(tx => tx.type === "投資" && tx.tx_date && tx.tx_date <= endDate)
+    .sort((a, b) => a.tx_date.localeCompare(b.tx_date) || a.seq - b.seq);
+  for (const tx of investments) {
+    if (!txByDay.has(tx.tx_date)) txByDay.set(tx.tx_date, []);
+    txByDay.get(tx.tx_date).push(tx);
+  }
+
+  const latestPrice = new Map();
+  const latestFx = new Map([[BASE_CURRENCY, 1]]);
+  for (const acc of state.accounts) {
+    const cur = String(acc.currency || "").toUpperCase();
+    if (cur && cur !== BASE_CURRENCY && acc.rate > 0 && !latestFx.has(cur)) latestFx.set(cur, acc.rate);
+  }
+  for (const sec of state.securities) {
+    const cur = String(sec.currency || "").toUpperCase();
+    if (cur && cur !== BASE_CURRENCY && sec.fx_rate > 0 && !latestFx.has(cur)) latestFx.set(cur, sec.fx_rate);
+  }
+  const positions = new Map();
+
+  const applyTrade = (tx) => {
+    const buying = isSecurityRef(tx.to_account);
+    if (isSecurityRef(tx.from_account) === buying) return;
+    const ticker = securityTicker(buying ? tx.to_account : tx.from_account).trim();
+    if (!ticker) return;
+    if (buying) {
+      const cashCur = accountCurrency(state, tx.from_account);
+      const fx = cashCur === BASE_CURRENCY ? 1 : (latestFx.get(cashCur) || accountRate(state, tx.from_account));
+      const shares = tx.in_amount ?? 0;
+      if (shares > 0) {
+        if (!positions.has(ticker)) positions.set(ticker, []);
+        positions.get(ticker).push({ shares, cost_twd: ((tx.out_amount ?? 0) + (tx.fee ?? 0)) * fx });
+      }
+      return;
+    }
+    let remaining = Math.max(0, tx.out_amount ?? 0);
+    const lots = positions.get(ticker) || [];
+    while (remaining > dust && lots.length) {
+      const lot = lots[0];
+      if (lot.shares <= dust) { lots.shift(); continue; }
+      const take = Math.min(remaining, lot.shares);
+      const fraction = take / lot.shares;
+      lot.cost_twd -= lot.cost_twd * fraction;
+      lot.shares -= take;
+      remaining -= take;
+      if (lot.shares <= dust) lots.shift();
+    }
+  };
+
+  const preDates = [...new Set([...stockByDay.keys(), ...fxByDay.keys(), ...txByDay.keys()].filter(d => d < startDate))].sort();
+  for (const d of preDates) {
+    for (const [cur, val] of fxByDay.get(d) || []) latestFx.set(cur, val);
+    for (const [ticker, val] of stockByDay.get(d) || []) latestPrice.set(ticker, val);
+    for (const tx of txByDay.get(d) || []) applyTrade(tx);
+  }
+
+  let count = 0;
+  for (let d = startDate; d <= endDate; d = shiftDateIso(d, 1)) {
+    for (const [cur, val] of fxByDay.get(d) || []) latestFx.set(cur, val);
+    for (const [ticker, val] of stockByDay.get(d) || []) latestPrice.set(ticker, val);
+    for (const tx of txByDay.get(d) || []) applyTrade(tx);
+
+    let marketValue = 0;
+    let totalCost = 0;
+    let activeCount = 0;
+    let complete = true;
+    for (const [ticker, lots] of positions) {
+      const shares = lots.reduce((sum, lot) => sum + lot.shares, 0);
+      if (shares <= dust) continue;
+      const sec = securities.get(ticker);
+      if (sec && !sec.include) continue;
+      activeCount += 1;
+      const price = latestPrice.get(ticker);
+      const cur = sec?.currency || BASE_CURRENCY;
+      const fx = cur === BASE_CURRENCY ? 1 : latestFx.get(cur);
+      if (!(price > 0) || !(fx > 0)) { complete = false; break; }
+      marketValue += shares * price * fx;
+      totalCost += lots.reduce((sum, lot) => sum + Math.max(0, lot.cost_twd), 0);
+    }
+    if (activeCount === 0 || complete) {
+      if (quotes.putIfChanged({
+        record_date: d, type: "PORTFOLIO", code: "TOTAL", quote: BASE_CURRENCY,
+        value: marketValue, cost_twd: totalCost, source: "historical close reconstruction (FIFO)", updated_at: now,
+      }, 1e-6)) count += 1;
+    }
+  }
+  return count;
 }
 
 function positiveQuote(value) {
@@ -383,42 +504,82 @@ export async function applyFxRates(store, fxRates) {
   for (const [code, quote] of Object.entries(fxRates ?? {})) {
     const currency = code.trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(currency) || currency === BASE_CURRENCY || currency === "NTD") continue;
-    const date = parseDateIso(quote?.date);
-    if (!date || date !== quote.date) continue;
-    try { rates.set(currency, { date, rate: positiveQuote(quote.rate), source: String(quote.source ?? "") }); } catch { /* Invalid quote. */ }
+    const hasHistory = Array.isArray(quote?.history);
+    const barMap = new Map();
+    const rawBars = hasHistory ? quote.history : [];
+    for (const bar of [...rawBars, { date: quote?.date, rate: quote?.rate }]) {
+      const date = parseDateIso(bar?.date);
+      if (!date || date !== bar?.date) continue;
+      try { barMap.set(date, positiveQuote(bar.rate)); } catch { /* Invalid quote. */ }
+    }
+    if (!barMap.size) continue;
+    const bars = [...barMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, rate]) => ({ date, rate }));
+    rates.set(currency, { hasHistory, bars, latest: bars[bars.length - 1], source: String(quote?.source ?? "") });
   }
-  if (!rates.size) return { updatedCount: 0 };
+  if (!rates.size) return { updatedCount: 0, historyCount: 0 };
   const noUpdates = new Error("沒有可更新的匯率");
   try {
     return await store.commit(["accounts", "securities", "market_history"], (handles, state) => {
-      const valid = new Map([...rates].filter(([code, quote]) => !state.market_history.some(
-        row => row.type.toUpperCase() === "FX" && row.code.toUpperCase() === code
-          && row.quote.toUpperCase() === BASE_CURRENCY && row.record_date > quote.date,
-      )));
-      if (!valid.size) throw noUpdates;
       const now = new Date().toISOString();
+      const today = todayIso();
       const quotes = upsertQuotes(handles.market_history, state.market_history);
-      for (const [code, quote] of valid) quotes.put({ record_date: quote.date, type: "FX", code, quote: BASE_CURRENCY,
-        value: quote.rate, cost_twd: 0, source: quote.source, updated_at: now });
+      let historyCount = 0;
+      let earliestChanged = "";
+      const spotUpdates = new Map();
+      let updatedCount = 0;
+
+      for (const [code, entry] of rates) {
+        let maxExistingDate = "";
+        for (const row of state.market_history) {
+          if (row.type.toUpperCase() === "FX" && row.code.toUpperCase() === code
+              && row.quote.toUpperCase() === BASE_CURRENCY && row.record_date > maxExistingDate) {
+            maxExistingDate = row.record_date;
+          }
+        }
+        if (!entry.hasHistory && maxExistingDate && entry.latest.date < maxExistingDate) continue;
+        let currencyHistoryChanged = false;
+        for (const bar of entry.bars) {
+          if (!entry.hasHistory && maxExistingDate && bar.date < maxExistingDate) continue;
+          if (quotes.putIfChanged({ record_date: bar.date, type: "FX", code, quote: BASE_CURRENCY,
+            value: bar.rate, cost_twd: 0, source: entry.source, updated_at: now })) {
+            historyCount += 1;
+            currencyHistoryChanged = true;
+            if (!earliestChanged || bar.date < earliestChanged) earliestChanged = bar.date;
+          }
+        }
+        if (!maxExistingDate || entry.latest.date >= maxExistingDate) {
+          spotUpdates.set(code, entry.latest);
+          if (currencyHistoryChanged
+              || state.accounts.some(a => a.currency?.toUpperCase() === code && Math.abs((a.rate || 0) - entry.latest.rate) > 1e-9)
+              || state.securities.some(s => s.currency?.toUpperCase() === code && Math.abs((s.fx_rate || 0) - entry.latest.rate) > 1e-9)) {
+            updatedCount += 1;
+          }
+        }
+      }
+      if (!updatedCount && !historyCount) throw noUpdates;
       const accounts = state.accounts.map(row => {
-        const quote = valid.get(row.currency?.toUpperCase());
+        const quote = spotUpdates.get(row.currency?.toUpperCase());
         if (!quote) return row;
         const account = { ...row, rate: quote.rate };
         handles.accounts.put(account);
         return account;
       });
       const securities = state.securities.map(row => {
-        const quote = valid.get(row.currency?.toUpperCase());
+        const quote = spotUpdates.get(row.currency?.toUpperCase());
         if (!quote) return row;
         const security = { ...row, fx_rate: quote.rate };
         handles.securities.put(security);
         return security;
       });
-      savePortfolio({ ...state, accounts, securities }, quotes, todayIso(), now);
-      return { updatedCount: valid.size };
+      const nextState = { ...state, accounts, securities };
+      if (earliestChanged && earliestChanged < today) {
+        rebuildPortfolioSnapshots(nextState, quotes, earliestChanged, shiftDateIso(today, -1), now);
+      }
+      savePortfolio(nextState, quotes, today, now, { ifChanged: true });
+      return { updatedCount, historyCount };
     });
   } catch (error) {
-    if (error === noUpdates) return { updatedCount: 0 };
+    if (error === noUpdates) return { updatedCount: 0, historyCount: 0 };
     throw error;
   }
 }
@@ -428,22 +589,28 @@ export async function applyStockQuotes(store, stockQuotes) {
   for (const [rawTicker, quote] of Object.entries(stockQuotes ?? {})) {
     const ticker = String(quote?.ticker || rawTicker || "").trim();
     if (!ticker) continue;
-    const recordDate = parseDateIso(quote?.date);
-    if (!recordDate || recordDate !== quote?.date) continue;
-    try {
-      const price = positiveQuote(quote.price);
-      const currency = String(quote.currency || "").trim().toUpperCase();
-      incoming.set(ticker.toUpperCase(), {
-        ticker,
-        price,
-        date: recordDate,
-        currency: /^[A-Z]{3}$/.test(currency) ? (currency === "NTD" ? BASE_CURRENCY : currency) : "",
-        market: String(quote.market || "").trim(),
-        source: String(quote.source || "github-quotes").trim(),
-      });
-    } catch { /* Skip invalid quote. */ }
+    const hasHistory = Array.isArray(quote?.history);
+    const barMap = new Map();
+    const rawBars = hasHistory ? quote.history : [];
+    for (const bar of [...rawBars, { date: quote?.date, price: quote?.price }]) {
+      const recordDate = parseDateIso(bar?.date);
+      if (!recordDate || recordDate !== bar?.date) continue;
+      try { barMap.set(recordDate, positiveQuote(bar.price)); } catch { /* Skip invalid bar. */ }
+    }
+    if (!barMap.size) continue;
+    const bars = [...barMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, price]) => ({ date, price }));
+    const currency = String(quote?.currency || "").trim().toUpperCase();
+    incoming.set(ticker.toUpperCase(), {
+      ticker,
+      hasHistory,
+      bars,
+      latest: bars[bars.length - 1],
+      currency: /^[A-Z]{3}$/.test(currency) ? (currency === "NTD" ? BASE_CURRENCY : currency) : "",
+      market: String(quote?.market || "").trim(),
+      source: String(quote?.source || "github-quotes").trim(),
+    });
   }
-  if (!incoming.size) return { updatedCount: 0, updatedTickers: [], skippedCount: 0 };
+  if (!incoming.size) return { updatedCount: 0, updatedTickers: [], historyCount: 0, skippedCount: 0 };
   const noUpdates = new Error("沒有可更新的股價");
   try {
     return await store.commit(["securities", "market_history"], (handles, state) => {
@@ -455,41 +622,64 @@ export async function applyStockQuotes(store, stockQuotes) {
       const byUpper = new Map(state.securities.map((row) => [row.ticker.toUpperCase(), row]));
       const nextSecurities = [...state.securities];
       const updatedTickers = [];
+      let historyCount = 0;
+      let earliestChanged = "";
       let skippedCount = 0;
 
-      for (const [upper, q] of incoming) {
-        const old = byUpper.get(upper);
-        if (old?.last_update && old.last_update.slice(0, 10) > q.date) {
+      for (const [, q] of incoming) {
+        const old = byUpper.get(q.ticker.toUpperCase());
+        const oldDate = old?.last_update ? old.last_update.slice(0, 10) : "";
+        if (!q.hasHistory && oldDate > q.latest.date) {
           skippedCount += 1;
           continue;
         }
         const code = q.currency || old?.currency || BASE_CURRENCY;
         const base = old ?? blankSecurity(q.ticker, nextSeq++, nextOrder++);
-        const updated = {
-          ...base,
-          currency: code,
-          market: q.market || base.market,
-          last_price: q.price,
-          last_update: q.date + (q.date === today ? now.slice(10) : "T00:00:00"),
-          source: q.source,
-          fx_rate: currencyRate(state, code),
-        };
-        handles.securities.put(updated);
-        quotes.put({ record_date: q.date, type: "STOCK", code: updated.ticker, quote: code, value: q.price, cost_twd: 0, source: q.source, updated_at: now });
-        if (old) {
-          const idx = nextSecurities.indexOf(old);
-          if (idx >= 0) nextSecurities[idx] = updated;
-        } else {
-          nextSecurities.push(updated);
+        for (const bar of q.bars) {
+          if (!q.hasHistory && oldDate > bar.date) continue;
+          if (quotes.putIfChanged({ record_date: bar.date, type: "STOCK", code: base.ticker, quote: code,
+            value: bar.price, cost_twd: 0, source: q.source, updated_at: now })) {
+            historyCount += 1;
+            if (!earliestChanged || bar.date < earliestChanged) earliestChanged = bar.date;
+          }
         }
-        updatedTickers.push(updated.ticker);
+        if (oldDate > q.latest.date) {
+          skippedCount += 1;
+          continue;
+        }
+        const priceChanged = !old || Math.abs((old.last_price || 0) - q.latest.price) > 1e-9;
+        const dateNewer = !old?.last_update || old.last_update.slice(0, 10) < q.latest.date;
+        const metaChanged = !old || old.currency !== code || (q.market && old.market !== q.market);
+        if (priceChanged || dateNewer || metaChanged) {
+          const updated = {
+            ...base,
+            currency: code,
+            market: q.market || base.market,
+            last_price: q.latest.price,
+            last_update: q.latest.date + (q.latest.date === today ? now.slice(10) : "T00:00:00"),
+            source: q.source,
+            fx_rate: currencyRate(state, code),
+          };
+          handles.securities.put(updated);
+          if (old) {
+            const idx = nextSecurities.indexOf(old);
+            if (idx >= 0) nextSecurities[idx] = updated;
+          } else {
+            nextSecurities.push(updated);
+          }
+          updatedTickers.push(updated.ticker);
+        }
       }
-      if (!updatedTickers.length) throw noUpdates;
-      savePortfolio({ ...state, securities: nextSecurities }, quotes, today, now);
-      return { updatedCount: updatedTickers.length, updatedTickers, skippedCount };
+      if (!updatedTickers.length && !historyCount) throw noUpdates;
+      const nextState = { ...state, securities: nextSecurities };
+      if (earliestChanged && earliestChanged < today) {
+        rebuildPortfolioSnapshots(nextState, quotes, earliestChanged, shiftDateIso(today, -1), now);
+      }
+      savePortfolio(nextState, quotes, today, now, { ifChanged: true });
+      return { updatedCount: updatedTickers.length, updatedTickers, historyCount, skippedCount };
     });
   } catch (error) {
-    if (error === noUpdates) return { updatedCount: 0, updatedTickers: [], skippedCount: incoming.size };
+    if (error === noUpdates) return { updatedCount: 0, updatedTickers: [], historyCount: 0, skippedCount: incoming.size };
     throw error;
   }
 }
