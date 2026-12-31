@@ -520,7 +520,7 @@ function updateSyncDot(status = backupStatus()) {
 }
 
 // ---------------------------------------------------------------- GitHub encrypted auto-backup
-const QUOTES_AUTO_SYNC_KEY = 'bk_quotes_auto_sync_at';
+const QUOTES_AUTO_SYNC_KEY = 'bk_quotes_auto_sync_at_v2';
 const QUOTES_AUTO_SYNC_MS = 2 * 60 * 60 * 1000;
 let quotesSyncInFlight = false;
 
@@ -686,7 +686,13 @@ async function registerServiceWorker() {
     navigator.serviceWorker.controller?.postMessage({ type: 'CACHE_STATUS' });
     if (reg.waiting && navigator.serviceWorker.controller) {
       // Cold start with a waiting worker: switch silently only when no draft is pending.
-      if (!hasUnsavedEntry()) { swRefreshing = true; swManualUpdate = false; reg.waiting.postMessage('SKIP_WAITING'); return; }
+      if (!hasUnsavedEntry()) {
+        swRefreshing = true;
+        swManualUpdate = false;
+        reg.waiting.postMessage('SKIP_WAITING');
+        setTimeout(reloadOnce, SW_RELOAD_FALLBACK_MS);
+        return;
+      }
       promptSwUpdate(reg);
     }
     reg.addEventListener('updatefound', () => {

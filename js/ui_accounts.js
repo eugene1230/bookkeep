@@ -49,7 +49,7 @@ function growthCard(app, { id, title, fn, granKey, color }) {
     wrap.appendChild(h('div', { class: 'sheet-error', text: `趨勢計算失敗：${e?.message || e}` }));
     return wrap;
   }
-  renderLineChart(chart, { points, color, formatValue: (v) => app.money(v, 'TWD', { mask: false }), privacyMode: app.privacy });
+  renderLineChart(chart, { points, color, formatValue: (v) => app.money(v, 'TWD', { mask: false }), privacyMode: app.privacy, tightScale: true });
   const hint = mode === '日' ? '最近 30 天' : mode === '月' ? '最近 12 個月（每週）' : '全部歷史（每月）';
   wrap.appendChild(h('div', { class: 'muted small growth-hint', text: `${hint} · 依已存市值紀錄階梯沿用` }));
   return wrap;
@@ -548,35 +548,41 @@ async function syncGithubQuotes(app, holdings, { triggerRefresh = false, silent 
     }
     const applied = await invest.applyStockQuotes(app.store, latest.data.quotes);
     const stockHistory = Number(applied?.historyCount || 0);
+    const rebuiltCount = Math.max(Number(applied?.rebuiltCount || 0), fxApplied ? 0 : 0);
+    const hasHistory = Object.values(latest.data.quotes).some((q) => Array.isArray(q?.history) && q.history.length > 1);
+    const missingHist = Array.isArray(applied?.missingTickers) ? applied.missingTickers : [];
     const stamp = String(latest.data.updated_at || '').slice(0, 10);
     const errs = Array.isArray(latest.data.errors) ? latest.data.errors : [];
     const errText = errs.length ? `；未取得 ${errs.length} 檔` : '';
+    const missText = missingHist.length ? `；缺歷史價 ${missingHist.join('、')}` : '';
+    const noHistText = !hasHistory ? '（遠端僅含單日價格，請確認私人倉庫 fetch_quotes.py 已更新）' : '';
     const trigText = triggered ? '（已同步新持股清單，約 20 秒後可再點一次取新價）' : '';
-    if (!applied.updatedCount && !fxApplied && !stockHistory && !fxHistory) {
+    if (!applied.updatedCount && !fxApplied && !stockHistory && !fxHistory && !rebuiltCount) {
       if (!silent) {
-        app.toast(`股價已是最新（遠端更新 ${stamp || '—'}）${errText}${trigText}`, {
+        app.toast(`股價已是最新（遠端更新 ${stamp || '—'}）${errText}${missText}${noHistText}${trigText}`, {
           duration: 4800,
           actionLabel: '請求重抓',
           onAction: () => syncGithubQuotes(app, holdings, { triggerRefresh: true }),
         });
       }
-      return true;
+      return hasHistory && !missingHist.length;
     }
     const parts = [];
     if (applied.updatedCount) parts.push(`${applied.updatedCount} 檔股價`);
     if (stockHistory > applied.updatedCount) parts.push(`補齊 ${stockHistory} 筆歷史收盤`);
+    if (rebuiltCount) parts.push(`補建 ${rebuiltCount} 日市值`);
     if (fxApplied) parts.push(`${fxApplied} 項匯率`);
     else if (fxHistory) parts.push(`補齊 ${fxHistory} 筆歷史匯率`);
     if (silent) {
-      app.toast(`已自動同步 ${parts.join('、')}${stamp ? `（${stamp}）` : ''}`, { duration: 3600 });
-      return true;
+      app.toast(`已自動同步 ${parts.join('、')}${stamp ? `（${stamp}）` : ''}${missText}`, { duration: 3600 });
+      return hasHistory && !missingHist.length;
     }
-    app.toast(`已更新 ${parts.join('、')}${stamp ? `（${stamp}）` : ''}${errText}${trigText}`, {
+    app.toast(`已更新 ${parts.join('、')}${stamp ? `（${stamp}）` : ''}${errText}${missText}${noHistText}${trigText}`, {
       duration: 4800,
       actionLabel: '請求重抓',
       onAction: () => syncGithubQuotes(app, holdings, { triggerRefresh: true }),
     });
-    return true;
+    return hasHistory && !missingHist.length;
   } catch (e) {
     if (!silent) app.alert('自動抓股價失敗', `${String(e?.message || e)}\n現有股價維持不變。`);
     return false;
